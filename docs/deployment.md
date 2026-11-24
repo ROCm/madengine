@@ -200,9 +200,11 @@ MAD's `scripts/common/dispatch/dispatch.sh` and starts one container per node wi
   `docker run` runs its command in the pod itself (the pod is the container), applying
   `-e` and `-v`; `docker stop/rm/ps/pull/image inspect` act on those processes and the
   pod's image; `scontrol show hostnames` expands the node list. Any other form fails
-  with a message naming it, rather than being guessed at. A card whose scripts predate
-  `dispatch.sh` (an older MAD checkout) is refused on every pod with exit status 2;
-  update MAD;
+  with a message naming it, rather than being guessed at. The card's script itself has
+  to use `dispatch.sh`: it sources `common/cluster.sh` or `common/dispatch/dispatch.sh`,
+  or calls `dispatch_run`/`dispatch_gather`. A script that does not (one from an older
+  MAD checkout, or one that calls `srun` itself, which a pod does not have) is refused
+  on every pod with exit status 2 and a message to update MAD;
 - the card's script directory and its sibling `common` directory travel in a
   ConfigMap (compressed, under 1 MiB);
 - results: `LOG_PATH` defaults to `/results/logs` on the run's results volume, which
