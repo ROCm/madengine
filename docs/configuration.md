@@ -587,7 +587,7 @@ relative order, list components in `order` (for example
 | Spec key | Meaning |
 |-----|---------|
 | `rocm` | ROCm release from the matrix (installed as TheRock wheels), or omit when the base image provides ROCm |
-| `python` | Python for a venv at `/opt/mad/venv`; omit to use the base image's python |
+| `python` | Python for a venv at `/opt/mad/venv`; omit to use the base image's python (only with `base`: the matrix's bare OS base has none) |
 | `components` | Mapping of component name to authorized build key; a full entry instead of a key is allowed and marked not authorized (its wheel metadata is checked before building) |
 | `order` | Component names that must install in this relative order, on top of the dependency order |
 | `base` | Base image (default: the matrix's `bare_os_base`) |

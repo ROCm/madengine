@@ -31,12 +31,14 @@ def _alive(pid):
         return False
 
 
-def _pod(tmp_path, card_script, index):
+def _pod(tmp_path, card_script, index, raw=False):
+    """One pod; the card's script uses dispatch.sh unless *raw*."""
     workspace = tmp_path / "ws"
     (workspace / "scripts" / "common" / "dispatch").mkdir(parents=True, exist_ok=True)
     (workspace / "scripts" / "common" / "dispatch" / "dispatch.sh").write_text("")
     (workspace / "scripts" / "card").mkdir(parents=True, exist_ok=True)
-    (workspace / "scripts" / "card" / "run.sh").write_text(card_script)
+    (workspace / "scripts" / "card" / "run.sh").write_text(
+        card_script if raw else ". ../common/dispatch/dispatch.sh\n" + card_script)
     env = dict(os.environ, MAD_K8S_WORKSPACE=str(workspace), MAD_K8S_STATE=str(tmp_path / "state"),
                MAD_K8S_RESULTS=str(tmp_path / "results"), MAD_K8S_NNODES="2",
                MAD_K8S_NODE_PREFIX="job", MAD_K8S_JOB_ID="7",
@@ -90,3 +92,37 @@ def test_pod0s_status_is_the_jobs(tmp_path):
     out, _ = proc.communicate(timeout=30)
     assert proc.returncode == 3, out
     assert (tmp_path / "results" / "job-0" / "exit_code").read_text() == "3\n"
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_a_card_that_calls_srun_itself_is_refused_on_every_pod(tmp_path, index):
+    """dispatch.sh in the checkout is not enough: the card's own script has to use
+    it. One that calls srun (e.g. MAD's large-ep-benchmark) would fail on pod 0
+    alone with "srun: command not found" while the other pods exit 0."""
+    marker = tmp_path / "ran"
+    proc = _pod(tmp_path, f"touch {marker}\nsrun bash -c 'hostname -I'\n", index, raw=True)
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 2, out
+    assert "does not reach its nodes through common/dispatch/dispatch.sh" in out
+    assert not marker.exists(), "the card's script ran"
+    assert (tmp_path / "results" / f"job-{index}" / "exit_code").read_text() == "2\n"
+
+
+@pytest.mark.parametrize("line", [
+    '. "${MAD_SCRIPTS_DIR}/common/cluster.sh"',
+    "source ../common/dispatch/dispatch.sh",
+    "dispatch_run node-step \"$SLURM_JOB_NODELIST\" true",
+])
+def test_a_card_that_uses_dispatch_runs(tmp_path, line):
+    marker = tmp_path / "ran"
+    # The line is only inspected: the card exits before reaching it.
+    proc = _pod(tmp_path, f"touch {marker}\nexit 0\n{line}\n", 1, raw=True)
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 0, out
+    assert marker.exists(), out
+
+
+def test_a_commented_out_dispatch_call_does_not_count(tmp_path):
+    proc = _pod(tmp_path, "# dispatch_run step nodes cmd\nsrun true\n", 0, raw=True)
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 2, out

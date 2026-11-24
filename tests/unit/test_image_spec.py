@@ -26,7 +26,7 @@ MATRIX = {
             "requires": ["rocm>=7.2,<7.3"]}},
     },
 }
-SPEC = {"rocm": "7.2", "components": {"torch": "2.10.0+rocm7.2"}}
+SPEC = {"rocm": "7.2", "python": "3.12", "components": {"torch": "2.10.0+rocm7.2"}}
 
 
 def write_mad(root, folder_spec=None):
@@ -59,7 +59,8 @@ class TestCardSpec:
             self.card({"extends": "${image_spec}", "gpu_arch": "gfx942",
                        "components": {"vllm": "x@y"}, "order": ["vllm", "torch"]}),
             {}, str(root))
-        assert spec == {"rocm": "7.2", "gpu_arch": "gfx942", "order": ["vllm", "torch"],
+        assert spec == {"rocm": "7.2", "python": "3.12", "gpu_arch": "gfx942",
+                        "order": ["vllm", "torch"],
                         "components": {"torch": "2.10.0+rocm7.2", "vllm": "x@y"}}
 
     def test_reference_into_compat(self, root):
@@ -106,7 +107,7 @@ class TestResolve:
         assert recorded["digest"] == plan.digest()
 
     def test_spec_without_components(self, root):
-        plan = image_spec.resolve({"rocm": "7.2"}, "AMD", name="m")
+        plan = image_spec.resolve({"rocm": "7.2", "python": "3.12"}, "AMD", name="m")
         assert plan.resolved["order"] == ["rocm"]
         assert plan.resolved["gpu_arch"] == "all"
 
@@ -275,3 +276,48 @@ class TestNamedImages:
             spec = image_spec.effective_image_spec({"name": "w/m", "_fs_rel_path": "w", "image_spec": value}, {},
                                                    str(tmp_path))
             assert spec["env"] == {"A": "1", "B": "2"} and spec["finish"] == ["check"] and spec["base"] == "b"
+
+
+class TestMatrixErrors:
+    """A broken compat/rocm.yaml or an unreachable wheel index is an
+    ImageSpecError with a readable message, never a raw traceback."""
+
+    def test_yaml_error_is_wrapped(self, tmp_path):
+        (tmp_path / "compat").mkdir()
+        (tmp_path / "compat" / "rocm.yaml").write_text("releases: [unclosed\n")
+        with pytest.raises(ImageSpecError, match="cannot be read"):
+            image_spec.load_matrix(str(tmp_path))
+
+    def test_malformed_release_is_named(self, tmp_path):
+        write_mad(tmp_path)
+        broken = dict(MATRIX, releases={"7.2": {"default_install": "therock"}})
+        (tmp_path / "compat" / "rocm.yaml").write_text(yaml.safe_dump(broken))
+        with pytest.raises(ImageSpecError, match="ROCm release 7.2: installs TheRock"):
+            image_spec.load_matrix(str(tmp_path))
+
+    def test_bare_os_spec_without_python_is_refused(self, tmp_path, monkeypatch):
+        write_mad(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ImageSpecError, match="bare OS base .* needs python"):
+            image_spec.resolve({"rocm": "7.2"}, "AMD", root=str(tmp_path), name="m")
+
+    def test_offline_completion_is_an_image_spec_error(self, tmp_path, monkeypatch):
+        import urllib.error
+
+        from madengine.stack import wheels
+
+        matrix = dict(MATRIX, components=dict(MATRIX["components"], vllm={"1.0@fw": {
+            "url": "https://fw.example/vllm-1.0-py3-none-any.whl",
+            "exclude": [{"name": "amd-quark", "reason": "no build"}]}}))
+        (tmp_path / "compat").mkdir()
+        (tmp_path / "compat" / "rocm.yaml").write_text(yaml.safe_dump(matrix))
+        monkeypatch.chdir(tmp_path)
+
+        def offline(wheel, use_cache=True):
+            raise urllib.error.URLError("Temporary failure in name resolution")
+
+        monkeypatch.setattr(wheels, "fetch_metadata", offline)
+        with pytest.raises(ImageSpecError, match="could not read the wheel's dependencies"):
+            image_spec.resolve({"rocm": "7.2", "python": "3.12",
+                                "components": {"vllm": "1.0@fw"}},
+                               "AMD", root=str(tmp_path), name="m")

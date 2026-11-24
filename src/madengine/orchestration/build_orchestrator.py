@@ -1154,6 +1154,24 @@ class BuildOrchestrator:
         self.rich_console.print("[bold cyan]🐳 Docker Configuration:[/bold cyan]")
         for model in models:
             model_name = model.get("name", "unknown")
+            if model.get(image_spec.SPEC_KEY) or self.additional_context.get(
+                image_spec.SPEC_KEY
+            ):
+                # The compute-node build runs a hand-written Dockerfile; it does
+                # not compose the image_spec's Dockerfile or pass MAD_BUILD_PLAN.
+                raise ConfigurationError(
+                    f"--build-on-compute does not support image_spec cards "
+                    f"({model_name} declares {image_spec.SPEC_KEY})",
+                    context=create_error_context(
+                        operation="build_on_compute",
+                        component="BuildOrchestrator",
+                    ),
+                    suggestions=[
+                        "Build the image without --build-on-compute "
+                        "(madengine build --registry ...), then run with the "
+                        "pushed image",
+                    ],
+                )
             dockerfile = model.get("dockerfile", "")
             dockerfile_path = ""
             for pattern in [
