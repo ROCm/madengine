@@ -916,14 +916,52 @@ class _FdWriter:
             return False
 
 
+def _flush_nonblocking(stream, fd: int) -> None:
+    """Flush what ``stream`` still buffers, without ever blocking on ``fd``.
+
+    When stdout is piped Python block-buffers it, and os._exit skips the
+    interpreter's final flush: without this the lines printed just before the
+    signal, usually the most useful context, would be lost. Best effort: the
+    flush is made with O_NONBLOCK set on the fd (flags restored after), so a
+    reader that has stopped reading drops the tail instead of stalling the
+    teardown. A flush the signal interrupted mid-write cannot be re-entered
+    (RuntimeError); that buffer is given up on.
+    """
+    flush = getattr(stream, "flush", None)
+    if flush is None:
+        return
+    flags = None
+    try:
+        if fcntl is not None:
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        flush()
+    except (RuntimeError, OSError, ValueError):
+        # RuntimeError: reentrant call; BlockingIOError (an OSError): the
+        # reader is full; ValueError: the stream is closed.
+        pass
+    finally:
+        if flags is not None:
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+            except OSError:
+                pass
+
+
 def _use_unbuffered_console() -> None:
-    """Point sys.stdout / sys.stderr at their file descriptors, unbuffered."""
+    """Point sys.stdout / sys.stderr at their file descriptors, unbuffered.
+
+    What the old streams still buffer is flushed first (best effort, never
+    blocking), so output printed before the signal is not lost.
+    """
     for attr, default_fd in (("stdout", 1), ("stderr", 2)):
         stream = getattr(sys, attr, None)
         try:
             fd = stream.fileno() if stream is not None else default_fd
         except (AttributeError, OSError, ValueError):
             fd = default_fd
+        if stream is not None and not isinstance(stream, _FdWriter):
+            _flush_nonblocking(stream, fd)
         setattr(sys, attr, _FdWriter(fd, getattr(stream, "encoding", None) or "utf-8"))
 
 
