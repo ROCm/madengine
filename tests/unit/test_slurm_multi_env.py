@@ -112,8 +112,43 @@ class TestRecipePrecheck:
         assert recipe_precheck({"MODEL_NAME": "M"}, bare, "gfx950") is None
         assert recipe_precheck({"MODEL_NAME": "M"}, self._checkout(tmp_path / "ok", 0), "gfx950") is None
 
+    @pytest.mark.parametrize("error", ["timeout", "oserror"])
+    def test_a_precheck_that_hangs_or_cannot_run_refuses(self, tmp_path, monkeypatch, error):
+        import subprocess
+        from madengine.deployment.slurm_multi_env import recipe_precheck
+        script = self._checkout(tmp_path, 0)
+
+        def run(cmd, *a, **kw):
+            if error == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+            raise PermissionError("Permission denied")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        refusal = recipe_precheck({"MODEL_NAME": "M"}, script, "gfx950")
+        assert refusal and refusal.startswith("recipe check refused: precheck.py")
+        assert ("did not finish" if error == "timeout" else "Permission denied") in refusal
+
 
 class TestPlacementDirectives:
+    @pytest.mark.parametrize("body, message", [
+        ("import time\ntime.sleep(30)\n", "did not finish within 1s"),
+        ("print('not json')\n", "did not answer with a JSON object"),
+    ])
+    def test_a_topology_tool_that_hangs_or_garbles_is_a_value_error(self, tmp_path, monkeypatch,
+                                                                    body, message):
+        from madengine.deployment import slurm_multi_env
+        script = tmp_path / "scripts" / "vllm_dissag" / "run.slurm"
+        tool = tmp_path / "scripts" / "common" / "topology" / "topology.py"
+        tool.parent.mkdir(parents=True)
+        script.parent.mkdir(parents=True)
+        script.write_text("")
+        tool.write_text(body)
+        monkeypatch.setattr(slurm_multi_env, "TOPOLOGY_HINTS_TIMEOUT", 1)
+        with pytest.raises(ValueError, match=message):
+            slurm_multi_env.placement_directives({"MAD_TOPOLOGY": "x.json"}, script)
+        with pytest.raises(ValueError, match=message):
+            slurm_multi_env.k8s_domain_affinity({"MAD_TOPOLOGY": "x.json"}, script, "r")
+
     def test_segment_from_the_checkouts_topology_tool(self, tmp_path):
         from madengine.deployment.slurm_multi_env import placement_directives
         tool = tmp_path / "scripts" / "common" / "topology" / "topology.py"
@@ -190,7 +225,7 @@ class TestEmitConfig:
         d = self._checkout(tmp_path)
         got = emit_config({"name": "vllm_dissag/c1", "scripts": str(d / "vllm_dissag" / "run_xPyD_models.slurm")}, tmp_path / "out")
         assert got["path"].endswith("out/vllm_dissag/c1.yaml")
-        assert open(got["path"]).read() == "card: vllm_dissag/c1\ncatalog: vllm_dissag\n"
+        assert Path(got["path"]).read_text() == "card: vllm_dissag/c1\ncatalog: vllm_dissag\n"
         assert len(got["sha256"]) == 64
 
     def test_nothing_for_other_cards_or_without_the_tool(self, tmp_path):
@@ -230,13 +265,13 @@ class TestEmitConfig:
         got = emit_config({"name": "c1", "scripts": str(d / "vllm_dissag" / "run_xPyD_models.slurm")},
                           tmp_path / "out", build, find)
         import json as _json, yaml as _yaml
-        written = _json.load(open(got["path"]))
+        written = _json.loads(Path(got["path"]).read_text())
         assert written["spec"] == {"base": "rocm/base:1", "python": "3.12",
                                    "components": {"torch": "2.13.0", "vllm": "0.30.0@fw"}}
         assert [u["component"] for u in written["unresolved"]] == ["mylib"]
-        matrix = _yaml.safe_load(open(got["compat"]))
+        matrix = _yaml.safe_load(Path(got["compat"]).read_text())
         assert matrix["components"]["vllm"]["0.30.0@fw"]["requires"] == ["torch==2.13.0"]
-        assert open(got["compat"]).read().startswith("# the checkout's matrix")
+        assert Path(got["compat"]).read_text().startswith("# the checkout's matrix")
         assert "0.30.0" not in (tmp_path / "compat" / "rocm.yaml").read_text()   # the checkout is untouched
 
     def test_the_manifest_records_each_file(self, tmp_path):

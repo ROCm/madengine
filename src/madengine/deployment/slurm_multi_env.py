@@ -130,6 +130,39 @@ def image_components(image_build: Optional[Dict[str, Any]]) -> Optional[str]:
     return ",".join(f"{n}={k}" for n, k in sorted(comps.items())) or None   # by name: one form everywhere
 
 
+RECIPE_PRECHECK_TIMEOUT = 120   # seconds
+TOPOLOGY_HINTS_TIMEOUT = 60     # seconds
+
+
+def _scheduler_hints(tool: Path, args: List[str], env: Dict[str, str]):
+    """topology.py scheduler-hints, parsed. A failure, a hang or an unreadable answer is a
+    ValueError naming MAD_TOPOLOGY, which the callers turn into a refusal."""
+    import json as _json
+    import os
+    import subprocess
+    import sys
+
+    try:
+        p = subprocess.run([sys.executable, str(tool), "scheduler-hints", *args],
+                           env={**os.environ, **env}, capture_output=True, text=True,
+                           timeout=TOPOLOGY_HINTS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"MAD_TOPOLOGY: {tool.name} scheduler-hints did not finish within "
+                         f"{TOPOLOGY_HINTS_TIMEOUT}s") from None
+    except OSError as exc:
+        raise ValueError(f"MAD_TOPOLOGY: {tool.name} scheduler-hints could not run ({exc})") from None
+    if p.returncode != 0:
+        raise ValueError(f"MAD_TOPOLOGY: {(p.stderr or p.stdout).strip()}")
+    try:
+        hints = _json.loads(p.stdout)
+    except ValueError:
+        hints = None
+    if not isinstance(hints, dict):
+        raise ValueError(f"MAD_TOPOLOGY: {tool.name} scheduler-hints did not answer with a JSON "
+                         f"object: {p.stdout.strip()[:200]!r}")
+    return hints
+
+
 def recipe_precheck(env: Dict[str, str], script_path: Path, gpu_arch: Optional[str]) -> Optional[str]:
     """MAD's recipe gate before submitting, when the target GPU is known (slurm.gpu_arch): the
     refusal text, or None. Runs the card checkout's scripts/common/recipe/precheck.py with the
@@ -144,8 +177,16 @@ def recipe_precheck(env: Dict[str, str], script_path: Path, gpu_arch: Optional[s
     tool = Path(script_path).resolve().parent.parent / "common" / "recipe" / "precheck.py"
     if not tool.is_file():
         return None
-    p = subprocess.run([sys.executable, str(tool), "--script", str(script_path), "--arch", str(gpu_arch)],
-                       env={**os.environ, **env}, capture_output=True, text=True, timeout=120)
+    try:
+        p = subprocess.run([sys.executable, str(tool), "--script", str(script_path), "--arch", str(gpu_arch)],
+                           env={**os.environ, **env}, capture_output=True, text=True,
+                           timeout=RECIPE_PRECHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # Fail closed: a check that cannot answer refuses, as a crashed one does.
+        return (f"recipe check refused: {tool.name} did not finish within "
+                f"{RECIPE_PRECHECK_TIMEOUT}s")
+    except OSError as exc:
+        return f"recipe check refused: {tool.name} could not run ({exc})"
     if p.returncode == 0:
         return None
     return (p.stderr or p.stdout).strip() or f"recipe check refused (exit {p.returncode})"
@@ -232,23 +273,14 @@ def placement_directives(env: Dict[str, str], script_path: Path) -> List[str]:
     checkout's scripts/common/topology/topology.py scheduler-hints says what to ask for
     (["--segment=18"] on SLURM's block topology). Nothing without a spec or the tool. Shared by
     madengine's SLURM path and the pipeline's STANDALONE mode, so both request the same."""
-    import json as _json
-    import os
-    import subprocess
-    import sys
-
     if not env.get("MAD_TOPOLOGY"):
         return []
     script_path = Path(script_path).resolve()
     tool = script_path.parent.parent / "common" / "topology" / "topology.py"
     if not tool.is_file():
         return []
-    p = subprocess.run([sys.executable, str(tool), "scheduler-hints", "--scheduler", "slurm",
-                        "--launcher", script_path.parent.name],
-                       env={**os.environ, **env}, capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise ValueError(f"MAD_TOPOLOGY: {(p.stderr or p.stdout).strip()}")
-    return [o for o in _json.loads(p.stdout).get("options") or [] if isinstance(o, str)]
+    hints = _scheduler_hints(tool, ["--scheduler", "slurm", "--launcher", script_path.parent.name], env)
+    return [o for o in hints.get("options") or [] if isinstance(o, str)]
 
 
 def platform_gpus_per_node(env: Dict[str, str], script_path: Path) -> Optional[int]:
@@ -274,23 +306,15 @@ def k8s_domain_affinity(env: Dict[str, str], script_path: Path, domain_label: Op
     (MAD_TOPOLOGY) places it in one and the site names its domain label; else None. A placement one
     Job cannot express raises ValueError. From the card checkout's topology.py scheduler-hints, as
     MAD's own Kubernetes submit uses it."""
-    import json as _json
-    import os
-    import subprocess
-    import sys
-
     if not env.get("MAD_TOPOLOGY") or not domain_label:
         return None
     script_path = Path(script_path).resolve()
     tool = script_path.parent.parent / "common" / "topology" / "topology.py"
     if not tool.is_file():
         return None
-    p = subprocess.run([sys.executable, str(tool), "scheduler-hints", "--scheduler", "kubernetes",
-                        "--launcher", script_path.parent.name, "--domain-label", domain_label],
-                       env={**os.environ, **env}, capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise ValueError(f"MAD_TOPOLOGY: {(p.stderr or p.stdout).strip()}")
-    for o in _json.loads(p.stdout).get("options") or []:
+    hints = _scheduler_hints(tool, ["--scheduler", "kubernetes", "--launcher", script_path.parent.name,
+                                    "--domain-label", domain_label], env)
+    for o in hints.get("options") or []:
         if isinstance(o, dict) and o.get("pod_affinity_topology_key"):
             return o["pod_affinity_topology_key"]
     return None

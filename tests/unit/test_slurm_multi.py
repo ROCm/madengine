@@ -269,6 +269,72 @@ class TestSlurmMultiPrepareScript:
         assert "exit $SCRIPT_EXIT_CODE" in script_text
 
 
+class TestSlurmMultiRecipeGateAndPlacement:
+    """MAD's recipe gate and the topology's placement on the SLURM path, end to end
+    through prepare() -> _prepare_slurm_multi_script."""
+
+    def _entry(self, gpu_arch=None, env=None):
+        entry = json.loads(json.dumps(PR186_MODEL_ENTRY))
+        if gpu_arch:
+            entry["slurm"]["gpu_arch"] = gpu_arch
+        entry["env_vars"].update(env or {})
+        return entry
+
+    def _tool(self, tmp_path, rel, body):
+        tool = tmp_path / "scripts" / "common" / rel
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text(body)
+        return tool
+
+    def _sbatch_files(self, tmp_path):
+        out = tmp_path / "slurm_results"
+        return sorted(out.glob("madengine_*.sh")) if out.is_dir() else []
+
+    def test_a_refused_recipe_writes_no_sbatch_file(self, tmp_path):
+        self._tool(tmp_path, "recipe/precheck.py",
+                   "import sys\nprint('not authorized on gfx950', file=sys.stderr)\nsys.exit(1)\n")
+        d = _slurm_multi_deployment(tmp_path, self._entry("gfx950"))
+        model = d.manifest["built_models"]["rocm/pytorch-private:sglang_disagg_mori_20260502"]
+        assert d._prepare_slurm_multi_script(model, "rocm/pytorch-private:sglang_disagg_mori_20260502") is False
+        assert d.prepare() is False
+        assert self._sbatch_files(tmp_path) == []
+        assert d.script_path is None
+
+    def test_a_hung_recipe_check_refuses(self, tmp_path):
+        import subprocess as _sp
+        self._tool(tmp_path, "recipe/precheck.py", "")
+        d = _slurm_multi_deployment(tmp_path, self._entry("gfx950"))
+        real_run = _sp.run
+
+        def run(cmd, *a, **kw):
+            if any(str(c).endswith("precheck.py") for c in cmd):
+                raise _sp.TimeoutExpired(cmd, kw.get("timeout"))
+            return real_run(cmd, *a, **kw)
+
+        with patch("subprocess.run", side_effect=run):
+            assert d.prepare() is False
+        assert self._sbatch_files(tmp_path) == []
+
+    def test_an_accepted_recipe_and_segment_reach_the_sbatch_lines(self, tmp_path):
+        self._tool(tmp_path, "recipe/precheck.py", "import sys\nsys.exit(0)\n")
+        self._tool(tmp_path, "topology/topology.py",
+                   "import json\nprint(json.dumps({'options': ['--segment=18'], 'notes': []}))\n")
+        d = _slurm_multi_deployment(tmp_path, self._entry("gfx950", {"MAD_TOPOLOGY": "nvl72.json"}))
+        assert d.prepare() is True
+        lines = Path(d.script_path).read_text().splitlines()
+        assert "#SBATCH --segment=18" in lines
+        # A directive, so it sits in the #SBATCH header, before the first command.
+        first_command = next(i for i, l in enumerate(lines) if l.strip() and not l.startswith("#"))
+        assert lines.index("#SBATCH --segment=18") < first_command
+
+    def test_a_hung_topology_tool_refuses(self, tmp_path):
+        self._tool(tmp_path, "topology/topology.py", "import time\ntime.sleep(30)\n")
+        d = _slurm_multi_deployment(tmp_path, self._entry(env={"MAD_TOPOLOGY": "nvl72.json"}))
+        with patch("madengine.deployment.slurm_multi_env.TOPOLOGY_HINTS_TIMEOUT", 1):
+            assert d.prepare() is False
+        assert self._sbatch_files(tmp_path) == []
+
+
 class TestSlurmMultiDropsStaleResults:
     """The wrapper has to clear the results file itself.
 
