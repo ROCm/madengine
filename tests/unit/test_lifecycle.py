@@ -543,6 +543,33 @@ time.sleep(60)
         assert code == 130, out
         assert "stopping containers" in out
 
+    def test_output_buffered_before_the_signal_reaches_a_piped_stdout(self, tmp_path):
+        """With stdout piped Python block-buffers it, and os._exit skips the
+        final flush: the line printed just before the signal used to be lost.
+        """
+        child = """
+import os, signal
+from madengine.core import lifecycle
+
+lifecycle.install_signal_handlers()
+print("line before signal: container X started")
+os.kill(os.getpid(), signal.SIGTERM)
+"""
+        env = dict(os.environ, MADENGINE_STATE_DIR=str(tmp_path / "state"))
+        proc = subprocess.run(
+            [sys.executable, "-c", child],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=env,
+            timeout=60,
+        )
+        assert proc.returncode == 130, proc.stderr
+        assert "line before signal: container X started" in proc.stdout
+        assert proc.stdout.index("line before signal") < proc.stdout.index(
+            "Received SIGTERM"
+        )
+
     @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
     def test_a_signal_during_a_console_write_still_tears_down(self, tmp_path, signum):
         """The signal lands while the main thread is inside a write to stdout.
