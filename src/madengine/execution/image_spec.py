@@ -128,14 +128,36 @@ def matrix_node(root: typing.Optional[str] = None):
             f"{MATRIX_FILE} not found in {os.path.abspath(root)}; image_spec needs "
             f"the MAD compatibility matrix (run from the MAD root or set MODEL_DIR)"
         )
-    return OmegaConf.load(path)
+    try:
+        return OmegaConf.load(path)
+    except Exception as e:  # yaml.YAMLError, OmegaConf errors, unreadable file
+        raise ImageSpecError(
+            f"{MATRIX_FILE} in {os.path.abspath(root)} cannot be read: "
+            f"{type(e).__name__}: {e}"
+        ) from None
 
 
 def load_matrix(root: typing.Optional[str] = None) -> typing.Dict:
-    """The compatibility matrix (``compat/rocm.yaml``) of the MAD checkout."""
-    from omegaconf import OmegaConf
+    """The compatibility matrix (``compat/rocm.yaml``) of the MAD checkout.
 
-    return OmegaConf.to_container(matrix_node(root), resolve=True)
+    Its shape is checked once here (compose.validate_matrix), so a malformed
+    entry is reported by name instead of as a KeyError deep in a build.
+    """
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    from madengine.stack import compose
+
+    node = matrix_node(root)
+    try:
+        matrix = OmegaConf.to_container(node, resolve=True)
+    except OmegaConfBaseException as e:
+        raise ImageSpecError(f"{MATRIX_FILE}: {e}") from None
+    try:
+        compose.validate_matrix(matrix)
+    except compose.ComposeError as e:
+        raise ImageSpecError(f"{MATRIX_FILE}: {e}") from None
+    return matrix
 
 
 def _card_spec(model_info: typing.Dict, root: str) -> typing.Optional[dict]:
@@ -267,10 +289,10 @@ def _resolve_composed(
     try:
         completion = (compose.completion_requirements(plan) if plan["exclude"]
                       else None)
+        prefix = dockerfile.write(plan, name, digest, "AMD",
+                                  root if root is not None else ".", completion)
     except compose.ComposeError as e:
         raise ImageSpecError(f"{name}: {e}") from None
-    prefix = dockerfile.write(plan, name, digest, "AMD",
-                              root if root is not None else ".", completion)
     return BuildPlan("AMD", prefix, {}, spec, resolved)
 
 
