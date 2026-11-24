@@ -1,6 +1,7 @@
 """Unit tests for madengine.stack (compose, Dockerfile generation, wheel indexes)."""
 
 import re
+import urllib.error
 from unittest.mock import patch
 
 import pytest
@@ -461,3 +462,64 @@ class TestSourceBuildsForPinnedStacks:
         assert "submodule update" not in text.split("# rocshmem")[1] and "build gfx942" in text
         with pytest.raises(compose.ComposeError, match="exactly one"):
             compose.compose({"components": {"x": "1@o"}}, {"components": {"x": {"1@o": {"run": ["a"], "url": "u"}}}})
+
+
+class TestBareOsBase:
+    def test_bare_os_spec_without_python_is_refused(self):
+        plan = compose.compose({"rocm": "10.1"}, MATRIX)
+        with pytest.raises(compose.ComposeError, match="bare OS base .* needs python"):
+            dockerfile.generate(plan, "w")
+
+    def test_python_or_an_own_base_is_enough(self):
+        dockerfile.generate(compose.compose({"rocm": "10.1", "python": "3.12"}, MATRIX), "w")
+        dockerfile.generate(compose.compose({"base": "img:py", "rocm": "10.1"}, MATRIX), "w")
+
+
+class TestValidateMatrix:
+    def test_the_test_matrix_is_valid(self):
+        compose.validate_matrix(MATRIX)
+
+    @pytest.mark.parametrize("change, message", [
+        (lambda m: m["releases"]["10.1"].pop("index"), "10.1: installs TheRock wheels and needs an index"),
+        (lambda m: m["releases"]["10.1"].update(index="nope"), "index 'nope' is not one of"),
+        (lambda m: m["components"]["torch"]["2.12.0+rocm10.1.0"].update(index="therok"),
+         "torch 2.12.0\\+rocm10.1.0: index 'therok'"),
+        (lambda m: m["components"].update(ucx="da3fac2a"), "component ucx: builds are a mapping"),
+        (lambda m: m["components"]["vllm"]["0.29.1@fw"].update(exclude="amd-quark"),
+         "exclude is a list"),
+        (lambda m: m["components"]["ucx"]["da3fac2a@rocm"].update(source="https://x/ucx.git"),
+         "source is a mapping"),
+        (lambda m: m["components"]["nixl"]["1.4.1+pr2191@kv"].update(requires="ucx"),
+         "requires is a list of strings"),
+        (lambda m: m.update(releases=["10.1"]), "releases is a mapping"),
+    ])
+    def test_malformed_matrix_names_the_entry(self, change, message):
+        import copy
+
+        matrix = copy.deepcopy(MATRIX)
+        change(matrix)
+        with pytest.raises(compose.ComposeError, match=message):
+            compose.validate_matrix(matrix)
+
+    def test_a_string_requires_in_a_spec_entry_is_refused(self):
+        spec = {"rocm": "10.1", "python": "3.14",
+                "components": {"foo": {"url": f"{FW}/foo-1.0-py3-none-any.whl",
+                                       "requires": "bar"}}}
+        with pytest.raises(compose.ComposeError, match="requires is a list of strings"):
+            compose.compose(spec, MATRIX)
+
+
+class TestCompletionOffline:
+    @pytest.mark.parametrize("error", [
+        OSError("Network is unreachable"),
+        urllib.error.URLError("Name or service not known"),
+    ])
+    def test_unreachable_index_is_a_compose_error(self, error):
+        plan = compose.compose(VLLM_SPEC, MATRIX)
+
+        def offline(wheel):
+            raise error
+
+        with pytest.raises(compose.ComposeError,
+                           match="could not read the wheel's dependencies"):
+            compose.completion_requirements(plan, fetch=offline)
