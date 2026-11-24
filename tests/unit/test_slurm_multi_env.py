@@ -8,6 +8,7 @@ import json
 import shlex
 from pathlib import Path
 
+import pytest
 import yaml
 
 from madengine.deployment.config_loader import PRESET_ENV_KEYS
@@ -250,6 +251,44 @@ class TestEmitConfig:
         got = json.loads(m.read_text())["built_models"]
         assert got["c1"]["emitted_config"]["path"].endswith("cfg/vllm_dissag/c1.yaml")
         assert "emitted_config" not in got["other"]
+
+
+    @pytest.mark.parametrize("keyed_by", ["image", "model"])
+    def test_the_manifest_path_finds_the_image_build(self, tmp_path, monkeypatch, keyed_by):
+        """Through write_emitted_configs, as `build --emit-config` runs it: a local build keys
+        built_models/built_images by the image name and the card has no image field; the
+        prebuilt (--use-image) path keys both by the model name. Either way the image build
+        entry reaches emit_config, so the image is generalized."""
+        import json
+        from madengine.cli.commands.build import write_emitted_configs
+        from madengine.stack import generalize
+        monkeypatch.setattr(generalize, "index_finder", lambda matrix: (lambda name, version: None))
+        d = self._checkout(tmp_path)
+        (d / "common" / "config" / "emit.py").write_text(
+            "import json, sys, os\n"
+            "a = sys.argv\n"
+            "card = json.load(open(a[a.index('--card-json') + 1]))\n"
+            "out = a[a.index('-o') + 1]\n"
+            "os.makedirs(os.path.dirname(out), exist_ok=True)\n"
+            "json.dump({'spec': card.get('_image_spec'),\n"
+            "           'image': card['env_vars'].get('DOCKER_IMAGE_NAME')}, open(out, 'w'))\n")
+        (tmp_path / "compat").mkdir()
+        (tmp_path / "compat" / "rocm.yaml").write_text(
+            "indexes: {fw: 'https://fw/'}\ncomponents:\n  torch:\n"
+            "    '2.13.0': {index: fw, requirement: torch==2.13.0}\n")
+        image = "ci-c1_vllm_dissag.ubuntu.amd"
+        build = {"model": "c1", "docker_image": image, "base_docker": "rocm/base:1",
+                 "image_info": {"python": "3.12.1", "packages": {"torch": "2.13.0"}}}
+        card = {"name": "c1", "scripts": str(d / "vllm_dissag" / "run_xPyD_models.slurm")}
+        key = image if keyed_by == "image" else "c1"
+        m = tmp_path / "build_manifest.json"
+        m.write_text(json.dumps({"built_images": {key: build}, "built_models": {key: card}}))
+        assert write_emitted_configs(str(m), str(tmp_path / "cfg")) == 1
+        got = json.loads(m.read_text())["built_models"][key]["emitted_config"]
+        written = json.loads(Path(got["path"]).read_text())
+        assert written["spec"] == {"base": "rocm/base:1", "python": "3.12",
+                                   "components": {"torch": "2.13.0"}}
+        assert written["image"] == image
 
 
 class TestImageComponents:
