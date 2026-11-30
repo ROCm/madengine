@@ -42,6 +42,7 @@ SpecArg = Annotated[str, typer.Argument(help="Workload folder or image_spec.yaml
 
 
 def _compose(ref: str, gpu_arch: Optional[str]) -> dict:
+    import yaml
     from omegaconf import OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
@@ -52,10 +53,9 @@ def _compose(ref: str, gpu_arch: Optional[str]) -> dict:
                               "compat": image_spec.matrix_node()}),
             resolve=True,
         )
-        compose.validate_matrix(both["compat"])
         plan = compose.compose(both["spec"], both["compat"], gpu_arch)
-    except (OSError, OmegaConfBaseException, image_spec.ImageSpecError,
-            compose.ComposeError) as e:
+    except (OSError, OmegaConfBaseException, yaml.YAMLError,
+            image_spec.ImageSpecError, compose.ComposeError) as e:
         console.print(f"[red]{escape(str(e))}[/red]")
         raise typer.Exit(ExitCode.INVALID_ARGS)
     plan["name"] = os.path.basename(os.path.dirname(os.path.abspath(path)))
@@ -76,11 +76,11 @@ def show(
         try:
             completion = (compose.completion_requirements(plan) if plan["exclude"]
                           else None)
-            text = dockerfile.generate(plan, plan["name"], completion=completion)
         except compose.ComposeError as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(ExitCode.INVALID_ARGS)
-        console.print(text, markup=False, highlight=False)
+        console.print(dockerfile.generate(plan, plan["name"], completion=completion),
+                      markup=False, highlight=False)
         return
     table = Table(title=f"{plan['name']} (install order, {plan['gpu_arch']})")
     for col in ("#", "component", "build", "from", "why"):
