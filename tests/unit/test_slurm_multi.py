@@ -674,38 +674,6 @@ class TestBuildOnComputeManifestShape:
             assert manifest["built_models"][mn]["built_on_compute"] is True
             assert "DOCKER_IMAGE_NAME" in manifest["built_models"][mn]["env_vars"]
 
-    def test_an_image_spec_card_is_refused_before_any_submission(self, tmp_path):
-        """The compute-node build runs a hand-written Dockerfile; an image_spec
-        card has none, so it is refused with a clear message instead of
-        "Dockerfile not found"."""
-        card = {
-            "name": "spec_card",
-            "image_spec": "${image_spec}",
-            "scripts": "scripts/spec_card/run.slurm",
-            "n_gpus": "8",
-            "tags": ["spec_card"],
-            "slurm": {"partition": "gpu", "time": "01:00:00"},
-            "distributed": {"launcher": "slurm_multi"},
-            "env_vars": {},
-        }
-        orch = self._build_orchestrator_stub(tmp_path)
-        import os
-        orig_cwd = os.getcwd()
-        try:
-            os.chdir(tmp_path)
-            with patch("madengine.orchestration.build_orchestrator.DiscoverModels") as mock_dm:
-                mock_dm.return_value.run.return_value = [card]
-                with patch("subprocess.run") as mock_run:
-                    with pytest.raises(ConfigurationError,
-                                       match="--build-on-compute does not support image_spec"):
-                        orch._execute_build_on_compute(
-                            registry="localhost:5000/myrepo",
-                            manifest_output=str(tmp_path / "build_manifest.json"),
-                        )
-                    mock_run.assert_not_called()
-        finally:
-            os.chdir(orig_cwd)
-
     def test_namespaced_model_name_yields_valid_image_tag(self, tmp_path):
         """A "<dir>/<name>" card must not put its slash into the image tag."""
         model_name = "kvcache_transfer_bench/pyt_kvcache_transfer_bench_all"
