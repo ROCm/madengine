@@ -88,14 +88,14 @@ def _python_list(value, where: str) -> typing.List[str]:
     )
 
 
-def _is_str_list(value) -> bool:
-    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+def _strings(value) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
 
 
 def _check_entry(name: str, key: str, entry: dict) -> None:
     where = f"{name} {key}"
     if not isinstance(entry, dict):
-        raise ComposeError(f"{where}: a build is a mapping, got {type(entry).__name__}")
+        raise ComposeError(f"{where}: a build is an object, got {type(entry).__name__}")
     unknown = set(entry) - _ENTRY_KEYS
     if unknown:
         raise ComposeError(f"{where}: unknown key(s) {', '.join(sorted(unknown))}")
@@ -105,31 +105,26 @@ def _check_entry(name: str, key: str, entry: dict) -> None:
     if entry.get("run") is not None and not (isinstance(entry["run"], list)
                                              and all(isinstance(s, str) for s in entry["run"])):
         raise ComposeError(f"{where}: run is a list of shell steps")
-    for list_key in ("requires", "system_packages"):
-        if entry.get(list_key) is not None and not _is_str_list(entry[list_key]):
-            raise ComposeError(f"{where}: {list_key} is a list of strings, "
-                               f"got {entry[list_key]!r}")
-    if entry.get("env") is not None and not isinstance(entry["env"], dict):
-        raise ComposeError(f"{where}: env is a mapping of variables")
-    gpu_arch = entry.get("gpu_arch")
-    if gpu_arch is not None and not (isinstance(gpu_arch, str) or _is_str_list(gpu_arch)):
-        raise ComposeError(f"{where}: gpu_arch is a string or a list of strings")
-    if entry.get("index") is not None and not isinstance(entry["index"], str):
-        raise ComposeError(f"{where}: index names one of the matrix's indexes")
+    requires = entry.get("requires")
+    if requires is not None and not _strings(requires):
+        raise ComposeError(f"{where}: requires is a list of requirement strings")
+    excludes = entry.get("exclude")
+    if excludes is not None and not (
+        isinstance(excludes, list) and all(isinstance(x, dict) for x in excludes)
+    ):
+        raise ComposeError(f"{where}: exclude is a list of {{name, reason}} entries")
+    for key in ("url", "requirement", "index"):
+        if entry.get(key) is not None and not isinstance(entry[key], str):
+            raise ComposeError(f"{where}: {key} must be a string")
+    if entry.get("source") is not None and not isinstance(entry["source"], dict):
+        raise ComposeError(f"{where}: source is an object with repo and commit")
     if entry.get("source"):
         source = entry["source"]
-        if not isinstance(source, dict):
-            raise ComposeError(f"{where}: source is a mapping with repo and commit")
         if not (source.get("repo") and source.get("commit")):
             raise ComposeError(f"{where}: source needs repo and commit")
         unknown = set(source) - _SOURCE_KEYS
         if unknown:
             raise ComposeError(f"{where}: unknown source key(s) {', '.join(sorted(unknown))}")
-        for list_key in ("cherry_pick", "steps", "sparse"):
-            if source.get(list_key) is not None and not _is_str_list(source[list_key]):
-                raise ComposeError(f"{where}: source {list_key} is a list of strings")
-        if not isinstance(source.get("patches") or [], list):
-            raise ComposeError(f"{where}: source patches is a list")
         for patch in source.get("patches") or []:
             if not isinstance(patch, dict) or not (patch.get("file") and patch.get("sha256")):
                 raise ComposeError(f"{where}: each patch needs a file (under docker/patches/) and its sha256")
@@ -138,62 +133,55 @@ def _check_entry(name: str, key: str, entry: dict) -> None:
                 raise ComposeError(f"{where}: unknown patch key(s) {', '.join(sorted(unknown))}")
             if os.path.isabs(patch["file"]) or ".." in patch["file"].split("/"):
                 raise ComposeError(f"{where}: patch file {patch['file']!r} must be a path under docker/patches/")
-    exclude = entry.get("exclude") or []
-    if not isinstance(exclude, list):
-        raise ComposeError(f"{where}: exclude is a list of {{name, reason}}")
-    for item in exclude:
-        if not (isinstance(item, dict) and item.get("name") and item.get("reason")):
+    for item in entry.get("exclude") or []:
+        if not (item.get("name") and item.get("reason")):
             raise ComposeError(f"{where}: exclude needs a name and the reason")
 
 
 def validate_matrix(matrix) -> None:
-    """Check the shape of a compatibility matrix once, before anything uses it.
+    """Check the shape of the compatibility matrix once, as ComposeError.
 
-    Raises ComposeError naming the offending release or build, instead of the
-    KeyError/AttributeError a malformed entry would give deep inside compose.
+    Checks what the matrix contains, so a partial matrix is fine: ``indexes``
+    maps names to URLs, a ROCm release that installs from TheRock has a known
+    ``index``, and every build is a valid entry that names a known index.
     """
     if not isinstance(matrix, dict):
-        raise ComposeError(f"the matrix is a mapping, got {type(matrix).__name__}")
-    for section in ("releases", "indexes", "components"):
-        if not isinstance(matrix.get(section) or {}, dict):
-            raise ComposeError(f"{section} is a mapping, got "
-                               f"{type(matrix[section]).__name__}")
-    indexes = matrix.get("indexes") or {}
-    for name, url in indexes.items():
-        if not isinstance(url, str):
-            raise ComposeError(f"index {name}: is a URL, got {url!r}")
-    for key in ("bare_os_base", "default_release"):
-        if matrix.get(key) is not None and not isinstance(matrix[key], (str, int, float)):
-            raise ComposeError(f"{key} is a string, got {matrix[key]!r}")
-
-    def known_index(where: str, index) -> None:
-        if index not in indexes:
-            raise ComposeError(
-                f"{where}: index {index!r} is not one of the matrix's indexes "
-                f"({', '.join(map(str, indexes)) or 'none'})"
-            )
-
-    for key, release in (matrix.get("releases") or {}).items():
-        where = f"ROCm release {key}"
+        raise ComposeError(f"compat must be an object, got {type(matrix).__name__}")
+    indexes = matrix.get("indexes")
+    if indexes is not None and not (
+        isinstance(indexes, dict) and all(isinstance(u, str) for u in indexes.values())
+    ):
+        raise ComposeError("compat indexes maps an index name to its URL")
+    known = indexes or {}
+    releases = matrix.get("releases")
+    if releases is not None and not isinstance(releases, dict):
+        raise ComposeError("compat releases maps a ROCm version to its release")
+    for version, release in (releases or {}).items():
         if not isinstance(release, dict):
-            raise ComposeError(f"{where}: is a mapping, got {type(release).__name__}")
-        if release.get("default_install") == "therock":
-            if not release.get("index"):
-                raise ComposeError(f"{where}: installs TheRock wheels and needs an index")
-        if release.get("index") is not None:
-            known_index(where, release["index"])
-        if release.get("pip_spec") is not None and not isinstance(release["pip_spec"], str):
-            raise ComposeError(f"{where}: pip_spec is a string such as \"==10.1.0\"")
-    for name, builds in (matrix.get("components") or {}).items():
-        if not isinstance(builds, dict):
+            raise ComposeError(f"compat release {version}: must be an object")
+        if release.get("default_install") == "therock" and release.get("index") not in known:
             raise ComposeError(
-                f"component {name}: builds are a mapping of build key to entry, "
-                f"got {type(builds).__name__}"
+                f"compat release {version}: index {release.get('index')!r} is not in "
+                f"indexes ({', '.join(known) or 'none'})"
             )
+    components = matrix.get("components")
+    if components is not None and not isinstance(components, dict):
+        raise ComposeError("compat components maps a component name to its builds")
+    for name, builds in (components or {}).items():
+        if not isinstance(builds, dict):
+            raise ComposeError(f"compat component {name}: builds are an object keyed by build")
         for key, entry in builds.items():
-            _check_entry(str(name), str(key), entry)
-            if entry.get("index") is not None:
-                known_index(f"{name} {key}", entry["index"])
+            _check_entry(name, str(key), entry)
+            _check_index(f"{name} {key}", entry, known)
+
+
+def _check_index(where: str, entry: dict, indexes: dict) -> None:
+    index = entry.get("index")
+    if index is not None and index not in indexes:
+        raise ComposeError(
+            f"{where}: index {index!r} is not in compat indexes "
+            f"({', '.join(indexes) or 'none'})"
+        )
 
 
 def _rocm_entry(matrix: dict, spec_rocm, gpu_arch: str) -> typing.Tuple[str, dict]:
@@ -212,9 +200,9 @@ def _rocm_entry(matrix: dict, spec_rocm, gpu_arch: str) -> typing.Tuple[str, dic
             f"ROCm {release_key}: composed images install TheRock wheels; "
             f"use a base image for legacy ROCm"
         )
-    if not release.get("index"):
-        raise ComposeError(f"ROCm {release_key}: the release has no wheel index in compat")
     pin = release.get("pip_spec", "")
+    if not release.get("index"):
+        raise ComposeError(f"ROCm {release_key}: the compat release has no index")
     return release_key, {
         "requirement": f"rocm[libraries,devel,device-{gpu_arch}]{pin}",
         "index": release["index"],
@@ -231,6 +219,7 @@ def compose(
     ``key``, ``version``, ``entry``, ``authorized`` and ``why`` (``selected``,
     ``rocm`` or ``required by <name>``).
     """
+    validate_matrix(matrix)
     arch = spec.get("gpu_arch") or gpu_arch or "all"
     spec = _for_arch(spec, arch)
     catalog = matrix.get("components") or {}
@@ -246,6 +235,7 @@ def compose(
     def add(name: str, key: str, entry: dict, authorized: bool, why: str) -> None:
         name = wheels.normalize(name)
         _check_entry(name, key, entry)
+        _check_index(f"{name} {key}", entry, matrix.get("indexes") or {})
         chosen[name] = {"name": name, "key": key, "version": build_version(key, entry),
                         "entry": entry, "authorized": authorized, "why": why}
         order_hint.append(name)
@@ -340,10 +330,14 @@ def compose(
     for i in items:
         env.update(i["entry"].get("env") or {})
     env.update(spec.get("env") or {})
+    base = _base(spec, matrix, arch)
+    if not python and base == matrix.get("bare_os_base", "ubuntu:24.04"):
+        raise ComposeError(
+            f"the spec builds on the bare OS image {base}, which has no python or "
+            f"pip: set python (a venv is created) or a base image that has one"
+        )
     return {
-        "base": _base(spec, matrix, arch),
-        # The matrix's bare OS base has no python or pip of its own.
-        "bare_os": not spec.get("base"),
+        "base": base,
         "copy": _copies(spec),
         "finish": list(spec.get("finish") or []),
         "python": python,
@@ -531,15 +525,7 @@ def completion_requirements(plan: dict, fetch=None) -> typing.List[str]:
                 f"{item['name']} {item['key']}: url is not a wheel filename ({url}); "
                 f"its dependencies cannot be read"
             )
-        try:
-            wheel = fetch(wheel)
-        except Exception as e:  # network (URLError is an OSError) or archive errors
-            raise ComposeError(
-                f"{item['name']} {item['key']}: could not read the wheel's "
-                f"dependencies from {url} ({type(e).__name__}: {e}); the plan "
-                f"excludes a dependency, so they are listed from the wheels' "
-                f"METADATA, which needs network access to the wheel index"
-            ) from None
+        wheel = fetch(wheel)
         for line in wheel.requires or []:
             try:
                 req = Requirement(line)

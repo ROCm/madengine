@@ -17,7 +17,7 @@ import shlex
 import typing
 
 from madengine.execution.image_spec import BUILD_INFO_PATH, PROBE_SCRIPT
-from madengine.stack.compose import ComposeError, fill
+from madengine.stack.compose import fill
 
 BUILD_DIR = os.path.join(".madengine", "build")
 PATCH_DIR = "/opt/mad/patches"
@@ -117,13 +117,6 @@ def generate(
     """
     if plan.get("exclude") and completion is None:
         raise ValueError("a plan with excludes needs its completion requirements")
-    if plan.get("bare_os") and not plan.get("python"):
-        # Without python the image uses the base's python and pip, and the
-        # bare OS base has neither: every install step would fail at build time.
-        raise ComposeError(
-            f"a spec on a bare OS base ({plan['base']}) needs python, e.g. "
-            f"python: \"3.12\"; or set base to an image that has python and pip"
-        )
     items = plan["items"]
     packages = BASE_PACKAGES + list(plan.get("system_packages") or [])
     for item in items:
