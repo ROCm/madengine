@@ -114,16 +114,19 @@ def pod_hostname_base(job_name: str, nnodes: int) -> str:
 
 
 def default_include_dirs(script_path: str) -> List[str]:
-    """The sibling `common` directory of the card's script directory, if any:
-    the shared helpers MAD's launchers source as ${SCRIPT_DIR}/../common."""
-    common = Path(script_path).parent.parent / "common"
-    return [str(common)] if common.is_dir() else []
+    """What MAD's launchers read besides their own directory, where present: the sibling
+    `common` directory (the shared helpers, ${SCRIPT_DIR}/../common) and the repository's
+    `compat` directory (the capability catalog the launchers check a recipe's roles
+    against, which on SLURM they find in the MAD checkout)."""
+    scripts = Path(script_path).parent.parent
+    dirs = [scripts / "common", scripts.parent / "compat"]
+    return [str(d) for d in dirs if d.is_dir()]
 
 
 class KubernetesSlurmMultiMixin:
     """Prepare and collect a slurm_multi card on Kubernetes (see module docstring)."""
 
-    def _slurm_multi_env(self, model_info: Dict, image: str) -> Dict[str, str]:
+    def _slurm_multi_env(self, model_info: Dict, image: str, image_info: Optional[Dict] = None) -> Dict[str, str]:
         """The card's submit layer, as on SLURM and Spur (slurm_multi_env.submit_env).
 
         Before, this path took only the card's env_vars and the run's, so the card's
@@ -139,6 +142,7 @@ class KubernetesSlurmMultiMixin:
             model_info, self.config.additional_context,
             Path(script).parent if script else None,
             self.config.additional_context.get("distributed") or {},
+            image_build=image_info,          # the image's manifest entry: its build plan, if any
         )
         for warning in warnings:
             self.console.print(f"[yellow]⚠ {warning}[/yellow]")
@@ -167,16 +171,20 @@ class KubernetesSlurmMultiMixin:
         return self.k8s_config.get(key)
 
     def _slurm_multi_gpus(self, model_info: Dict) -> int:
+        from .slurm_multi_env import platform_gpus_per_node
+        env = {**(model_info.get("env_vars") or {}), **(self.config.additional_context.get("env_vars") or {})}
+        # A card without a GPU count (no GPU facts) takes its platform's, as MAD's launchers do.
+        platform = (platform_gpus_per_node(env, Path(model_info["scripts"])) if model_info.get("scripts") else None)
         for v in (self._user_k8s("gpu_count"), (model_info.get("slurm") or {}).get("gpus_per_node"),
-                  model_info.get("n_gpus")):
+                  model_info.get("n_gpus"), platform):
             try:
                 if v is not None and int(v) > 0:
                     return int(v)
             except (TypeError, ValueError):
                 pass
         raise ValueError(
-            "GPUs per pod unknown: set k8s.gpu_count (the card has no slurm.gpus_per_node "
-            "and n_gpus is not a positive number)"
+            "GPUs per pod unknown: set k8s.gpu_count (the card has no slurm.gpus_per_node, "
+            "n_gpus is not a positive number, and no platform catalog is at hand)"
         )
 
     def _slurm_multi_nnodes(self, model_info: Dict) -> int:
@@ -237,7 +245,14 @@ class KubernetesSlurmMultiMixin:
             f"({Path(script).parent}{', ' + ', '.join(include) if include else ''})[/dim]"
         )
 
-        env = self._slurm_multi_env(model_info, image)
+        env = self._slurm_multi_env(model_info, image, image_info)
+        # MAD's recipe gate before the Job is created, when the target GPU is known here
+        # (k8s.gpu_arch, else slurm.gpu_arch): as on SLURM (slurm_multi_env.recipe_precheck).
+        from .slurm_multi_env import recipe_precheck
+        arch = k8s.get("gpu_arch") or (self.config.additional_context.get("slurm") or {}).get("gpu_arch")
+        refusal = recipe_precheck(env, Path(script), arch)
+        if refusal:
+            raise ValueError(f"{refusal} (set env_vars RECIPE_CHECK=0 to submit anyway)")
         # One id per run: SLURM_JOB_ID in the pods, and the run's own results directory.
         self._slurm_multi_run_id = str(int(time.time()) % 100000000)
         env.update({
@@ -305,6 +320,12 @@ class KubernetesSlurmMultiMixin:
                 {"labelSelector": {"matchLabels": {HOST_NETWORK_LABEL: "true"}},
                  "namespaceSelector": {},
                  "topologyKey": "kubernetes.io/hostname"}]}}
+        # The topology's placement: the whole Job inside one scale-up domain (the site's label).
+        from .slurm_multi_env import k8s_domain_affinity
+        key = k8s_domain_affinity(env, Path(script), k8s.get("domain_label") or env.get("MAD_K8S_DOMAIN_LABEL"))
+        if key:
+            pod_spec.setdefault("affinity", {})["podAffinity"] = {"requiredDuringSchedulingIgnoredDuringExecution": [
+                {"labelSelector": {"matchLabels": {"job-name": self.job_label}}, "topologyKey": key}]}
         if k8s.get("node_selector"):
             pod_spec["nodeSelector"] = k8s["node_selector"]
         if k8s.get("tolerations"):

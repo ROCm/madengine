@@ -254,3 +254,4 @@ def _version_key(version: str):
         return (0, Version(version))
     except InvalidVersion:
         return (-1, version)
+

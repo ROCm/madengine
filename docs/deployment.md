@@ -235,6 +235,8 @@ What the script needs from the cluster is pod-spec configuration, never a card c
 | `host_network` | pods on the node's network, so RoCE uses the node's NICs; one host-network slurm_multi pod per node, across runs and namespaces (madengine's agent and the card's servers bind fixed ports) |
 | `pod_annotations` | e.g. `{"k8s.v1.cni.cncf.io/networks": "rdma-net"}`: a Multus secondary network giving each pod its own RDMA interface |
 | `results_access_mode` | results PVC access mode (default `ReadWriteMany` for multi-node). `ReadWriteOnce` works when every pod lands on one node, e.g. a cluster with only `local-path` storage |
+| `gpu_arch` | the pods' GPU target (e.g. `gfx950`); runs MAD's recipe gate before the Job is created (see [Recipe gate and topology placement](#recipe-gate-and-topology-placement)) |
+| `domain_label` | the node label naming a scale-up domain; with a `MAD_TOPOLOGY` that places the run in one domain, every pod is held inside one value of it |
 
 Host-level `docker run` options in the script (`--device`, `--network host`,
 `--privileged`, `--ulimit`, `--shm-size`, ...) are ignored; the keys above are where
@@ -369,6 +371,7 @@ The deployment target is automatically detected from the `slurm` key in the conf
 - `exclusive`: Exclusive node access (default: `true`)
 - `scheduler`: SLURM flavor - `slurm` (default) or `spur` (see below)
 - `rendezvous_timeout`: spur only; seconds a node waits for rank 0 to publish `MASTER_ADDR` (default: 900)
+- `gpu_arch`: the target GPU (e.g. `gfx950`); for `slurm_multi` cards it runs MAD's recipe gate before `sbatch` (see [Recipe gate and topology placement](#recipe-gate-and-topology-placement))
 
 See [examples/slurm-configs/](../examples/slurm-configs/) for complete examples.
 
@@ -497,6 +500,30 @@ For workloads that orchestrate their own per-node Docker containers (e.g. SGLang
 ```
 
 Unlike templated launchers, slurm_multi runs the model's `.slurm` script directly on baremetal. The script manages its own Docker containers via `srun` internally. See [Launchers Guide — slurm_multi](launchers.md#9-slurm_multi-self-managed-escape-hatch) for details.
+
+#### Recipe gate and topology placement
+
+Two checks run from the card's MAD checkout before anything is submitted, on SLURM and
+on Kubernetes alike; each is a no-op when its tool is missing (an older MAD checkout).
+
+- **Recipe gate.** When the target GPU is known before submission -- `slurm.gpu_arch`
+  on SLURM, `k8s.gpu_arch` (else `slurm.gpu_arch`) on Kubernetes -- madengine runs the
+  checkout's `scripts/common/recipe/precheck.py --script <card script> --arch <gpu_arch>`
+  with the card's submit environment. A non-zero exit refuses the run before `sbatch`
+  (no batch script is written) or before the Job is created, with the tool's message.
+  The gate fails closed: a precheck that crashes, cannot be started, or does not finish
+  within 120 s refuses too. Without a known GPU nothing is checked here; the launcher
+  still checks on the allocated nodes. Set `RECIPE_CHECK=0` in the card's or the run's
+  `env_vars` to submit anyway.
+- **Placement.** When the run names a topology spec (`MAD_TOPOLOGY` in `env_vars`), the
+  checkout's `scripts/common/topology/topology.py scheduler-hints` says what the
+  scheduler has to provide. On SLURM each option it returns becomes an `#SBATCH` line
+  of the generated script (for example `#SBATCH --segment=18` on a block topology, so
+  each role stays inside one scale-up domain). On Kubernetes, when the site names its
+  scale-up domain node label with `k8s.domain_label` (or `MAD_K8S_DOMAIN_LABEL`), the
+  Job gets a required pod affinity on that label, so every pod lands in one domain. A
+  placement the scheduler cannot express (for example one domain per role in a single
+  Job), a failing or hung tool (60 s), or an unreadable answer refuses the run.
 
 ### Running Inside salloc
 
