@@ -155,14 +155,16 @@ class DockerBuilder:
         except Exception:
             return None
 
-    def _resolve_base_docker(self, dockerfile: str) -> str:
+    def _resolve_base_docker(self, dockerfile: str, build_arg: typing.Optional[typing.Dict] = None) -> str:
         """Resolve the base image the Dockerfile builds ``FROM``.
 
-        Prefers a ``BASE_DOCKER`` override from ``docker_build_arg`` context,
+        Prefers a ``BASE_DOCKER`` override from ``docker_build_arg`` context, then a
+        ``BASE_IMAGE`` build arg,
         otherwise reads ``ARG BASE_DOCKER=`` from the Dockerfile.
 
         Args:
             dockerfile: Path to the Dockerfile.
+            build_arg: This build's resolved build args.
 
         Returns:
             str: The base image reference, or ``""`` if it cannot be determined.
@@ -172,6 +174,9 @@ class DockerBuilder:
             and "BASE_DOCKER" in self.context.ctx["docker_build_arg"]
         ):
             return str(self.context.ctx["docker_build_arg"]["BASE_DOCKER"])
+        given = {**(build_arg or {}), **self.context.ctx.get("docker_build_arg", {})}
+        if given.get("BASE_IMAGE"):
+            return str(given["BASE_IMAGE"])
         try:
             return str(
                 self.console.sh(
@@ -368,7 +373,7 @@ class DockerBuilder:
                 # registry. Log in when — and only when — there is no existing
                 # login to reuse, so an ambient `docker login` (e.g. an
                 # organisation access token) is left alone.
-                base_docker = self._resolve_base_docker(dockerfile)
+                base_docker = self._resolve_base_docker(dockerfile, run_build_arg)
                 base_registry = self._registry_of(base_docker)
                 if credentials and not has_ambient_docker_auth(base_registry):
                     login_to_registry(

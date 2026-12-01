@@ -81,7 +81,6 @@ class TestSlurmMultiJob:
         assert (env["MAD_K8S_NNODES"], env["MAD_K8S_NODE_PREFIX"]) == ("2", d.job_name)
         assert env["MAD_K8S_SCRIPT"] == "scripts/demo/run_xPyD_models.slurm"
         assert env["MAD_K8S_ARGS"] == "-N 2 -n 2"
-        assert len(env["MAD_K8S_AGENT_TOKEN"]) == 64   # random per run; the agents require it
 
     def test_gpus_come_from_the_card_unless_k8s_says(self, tmp_path, monkeypatch):
         _, _, pod, _ = _prepared(tmp_path, monkeypatch)
@@ -195,8 +194,7 @@ class TestPodHostnames:
 
 class TestRdmaNetworking:
     def test_host_network_puts_one_pod_per_node_across_runs(self, tmp_path, monkeypatch):
-        # Host-network pods share the node's ports (the shim agent's and the card's
-        # own), so no two -- of this run or another run, in any namespace -- may
+        # Host-network pods share the node's ports (the card's own), so no two -- of this run or another run, in any namespace -- may
         # land on one node.
         from madengine.deployment.k8s_slurm_multi import HOST_NETWORK_LABEL
         _, job, pod, _ = _prepared(tmp_path, monkeypatch, k8s={"host_network": True})
