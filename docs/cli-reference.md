@@ -102,7 +102,7 @@ madengine build [OPTIONS]
 | `--use-image` | | TEXT | `None` | Skip Docker build and use a pre-built image. Pass an image name, or `auto` to resolve from model card's `DOCKER_IMAGE_NAME`. Mutually exclusive with `--registry` and `--build-on-compute` |
 | `--build-on-compute` | | FLAG | `False` | Build Docker images on a SLURM compute node and push to registry. Requires `--registry` |
 | `--explain` | | FLAG | `False` | Print the Dockerfile and resolved `image_spec` build plan for each selected model, then exit without building |
-| `--dry-run` | | FLAG | `False` | Write the build manifest with each model's `docker build` command (`build_command`), without building, pulling, logging in or pushing. The command is the one a real build runs. The manifest is marked `"dry_run": true` and `madengine run` refuses it. Not supported with `--use-image`, `--build-on-compute` or `platform: bare_metal` |
+| `--dry-run` | | FLAG | `False` | Write the build manifest with each model's `docker build` command (`build_command`), without building, pulling, logging in or pushing. The command is the one a real build runs. The manifest is marked `"dry_run": true` and `madengine run` refuses it unless that run is itself `--dry-run`. Not supported with `--use-image`, `--build-on-compute` or `platform: bare_metal` |
 | `--batch-manifest` | | TEXT | `None` | Input batch.json file for batch build mode |
 | `--additional-context` | `-c` | TEXT | `"{}"` | Additional context as JSON string |
 | `--additional-context-file` | `-f` | TEXT | `None` | File containing additional context JSON; `--additional-context` is merged over it key by key |
@@ -263,6 +263,7 @@ madengine run [OPTIONS]
 | `--clean-docker-cache` | | FLAG | `False` | Rebuild images without using cache (full workflow) |
 | `--skip-model-run` | | FLAG | `False` | Skip the model script inside each container. The container still starts and `pre_scripts` still run; only the model script invocation is skipped (status reported as `SKIPPED`, exit code `0`). Combine with `--keep-alive` to leave a live container for manual exec. Ignored with a warning on SLURM/K8s targets. See [Usage — Skip model run](usage.md#skip-model-run-after-build). |
 | `--require-pinned-image` | | FLAG | `False` | Pull registry images by the `sha256` digest recorded in the build manifest (`repo@sha256:...`) instead of by tag, so a tag that moved between build and run fails loudly instead of silently running a different image. Fails immediately — with no tag fallback — if the manifest has no digest for an image. Equivalent to the `require_pinned_image` additional-context key. See [Configuration — Pinned image digests](configuration.md#pinned-image-digests). |
+| `--dry-run` | | FLAG | `False` | Build and run nothing. Record each model's `docker run` command in the manifest as `built_images.<image>.run_command` (and the first one as `docker_run_cmd`), using the same code a real run uses. No image is looked up, pulled or loaded, no container starts, and `perf.csv` is not written. With `--tags` the build is planned too (see `build --dry-run`); with `--manifest-file` it accepts a `build --dry-run` manifest. Hardware comes from this host's GPUs, or from `--additional-context` on a host without them (`gpu_vendor`, `docker_gpus`, `gpu_renderDs`, and `docker_env_vars` `MAD_GPU_VENDOR`, `MAD_SYSTEM_NGPUS`, `MAD_SYSTEM_GPU_ARCHITECTURE`, `MAD_SYSTEM_HIP_VERSION`, `MAD_SYSTEM_GPU_PRODUCT_NAME`, plus `host_os`, `ctx_test`, `is_wsl`, `numa_balancing`). Local Docker only. The command differs from a real run in two ways: `ROCM_PATH` is left out unless you set it (a real run finds it by probing the image), and the `--label madengine.session` / `owner_pid` values belong to the planning process. Secrets are masked. |
 | `--manifest-output` | | TEXT | `build_manifest.json` | Output file for build manifest (full workflow) |
 | `--summary-output` | `-s` | TEXT | `None` | Output file for summary JSON |
 | `--live-output` | `-l` | FLAG | `False` | Print output in real-time |
@@ -294,6 +295,9 @@ madengine run --tags dummy \
 
 # Run with pre-built images (manifest-based)
 madengine run --manifest-file build_manifest.json
+
+# Record the docker build and docker run commands without running anything
+madengine run --tags model --dry-run
 
 # Build in this invocation but skip executing containers (CI: images + manifest only)
 madengine run --tags model \

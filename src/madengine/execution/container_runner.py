@@ -1568,6 +1568,7 @@ class ContainerRunner:
         tools_json_file: str = "scripts/common/tools.json",
         phase_suffix: str = "",
         generate_sys_env_details: bool = True,
+        dry_run: bool = False,
     ) -> typing.Dict:
         """Run a model in a Docker container.
 
@@ -1583,16 +1584,23 @@ class ContainerRunner:
             tools_json_file: Path to tools configuration file
             phase_suffix: Suffix for log file name (e.g., ".run" or "")
             generate_sys_env_details: Whether to collect system environment details
+            dry_run: Compose the ``docker run`` command and return it in
+                ``docker_run_cmd`` (status ``DRY_RUN``) without starting a
+                container. The image is not looked up, so the in-image ROCm
+                path probe is skipped and ``ROCM_PATH`` is left out unless the
+                user supplied it.
 
         Returns:
             dict: Execution results including performance metrics
         """
+        action = "Planning" if dry_run else "Running"
         self.rich_console.print(
-            f"[bold green]🏃 Running model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan] [dim]in container[/dim] [yellow]{docker_image}[/yellow]"
+            f"[bold green]🏃 {action} model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan] [dim]in container[/dim] [yellow]{docker_image}[/yellow]"
         )
 
         # Resolve image: if model-specific image is missing, try shared primus_pretrain image (one build for all configs)
-        docker_image = self._resolve_docker_image(docker_image, model_info["name"])
+        if not dry_run:
+            docker_image = self._resolve_docker_image(docker_image, model_info["name"])
 
         timeout = resolve_run_timeout(model_info, timeout)
         log_file_path = make_run_log_file_path(model_info, docker_image, phase_suffix)
@@ -1745,7 +1753,8 @@ class ContainerRunner:
             )
 
         if (
-            self.context
+            not dry_run
+            and self.context
             and str(self.context.ctx.get("gpu_vendor", "")).upper().find("AMD") != -1
         ):
             from madengine.utils.rocm_path_resolver import finalize_container_rocm_path
@@ -1796,7 +1805,7 @@ class ContainerRunner:
         should_collect_sys_env = (
             ctx_sys_env if ctx_sys_env is not None else generate_sys_env_details
         )
-        if should_collect_sys_env:
+        if should_collect_sys_env and not dry_run:
             self.gather_system_env_details(
                 pre_encapsulate_post_scripts, model_info["name"]
             )
@@ -1864,6 +1873,10 @@ class ContainerRunner:
         # not inside a madengine-managed Docker. The script manages its own containers via srun.
         launcher = self._resolve_launcher(model_info)
         if is_self_managed_launcher(launcher):
+            if dry_run:
+                # No madengine-managed container, so there is no command to plan.
+                run_results["status"] = "DRY_RUN"
+                return run_results
             self.rich_console.print(
                 f"\n[bold cyan]🖥️ Self-managed launcher (launcher: {launcher})[/bold cyan]"
             )
@@ -1880,6 +1893,22 @@ class ContainerRunner:
                 run_env=run_env,
             )
         # ========== END SELF-MANAGED CHECK ==========
+
+        if dry_run:
+            # The same command Docker() would start; masked like the real one.
+            run_results["docker_run_cmd"] = redact_secrets(
+                Docker.compose_run_command(
+                    docker_image,
+                    container_name,
+                    docker_options,
+                    userid=self.console.sh("id -u"),
+                    groupid=self.console.sh("id -g"),
+                    cwd=os.getcwd(),
+                    keep_alive=keep_alive,
+                )
+            )
+            run_results["status"] = "DRY_RUN"
+            return run_results
 
         self.rich_console.print(
             f"\n[bold blue]🏃 Starting Docker container execution...[/bold blue]"
@@ -3546,6 +3575,113 @@ class ContainerRunner:
                 f"with docker_run_cmd: {e}[/yellow]"
             )
 
+    def _merge_manifest_context(self, manifest: typing.Dict) -> None:
+        """Fold the manifest's deployment_config and context into additional_context."""
+        # Load deployment_config from manifest for GPU resolution
+        if "deployment_config" in manifest and not self.additional_context:
+            self.additional_context = {
+                "deployment_config": manifest["deployment_config"]
+            }
+        # Merge manifest context (e.g. skip_perf_collection for multi-node SLURM aggregation)
+        if "context" in manifest and isinstance(manifest["context"], dict):
+            self.additional_context = {
+                **(self.additional_context or {}),
+                **manifest["context"],
+            }
+
+    def _planned_run_image(
+        self, image_name: str, build_info: typing.Dict, model_info: typing.Dict
+    ) -> str:
+        """Return the image a real run would start, without pulling or loading it."""
+        require_pinned = bool(
+            (self.additional_context or {}).get("require_pinned_image")
+        )
+        if build_info.get("local_image"):
+            return resolve_pinned_image(
+                build_info.get("docker_image"),
+                build_info.get("image_digest"),
+                require_pinned,
+                model_name=model_info.get("name", ""),
+            )
+        if build_info.get("registry_image"):
+            return resolve_pinned_image(
+                build_info["registry_image"],
+                build_info.get("image_digest"),
+                require_pinned,
+                model_name=model_info.get("name", ""),
+            )
+        return image_name
+
+    def plan_run_commands(
+        self,
+        manifest_file: str,
+        keep_alive: bool = False,
+        tools_json_file: str = "scripts/common/tools.json",
+    ) -> typing.Dict:
+        """Record the ``docker run`` command of every model in a manifest.
+
+        Nothing is started: no image is looked up, pulled or loaded, no registry
+        login happens, and neither ``perf.csv`` nor a log file is written. Each
+        image gains a ``run_command`` entry, and the manifest's top-level
+        ``docker_run_cmd`` is set from the first one, as a real run does.
+
+        Args:
+            manifest_file: Path to build_manifest.json
+            keep_alive: Plan the ``cat`` command instead of the watchdog
+            tools_json_file: Tools configuration to apply
+
+        Returns:
+            dict: ``planned_runs``, one entry per planned model
+
+        Raises:
+            RuntimeError: If a model's command cannot be composed, for example
+                when it asks for more GPUs than the context describes.
+        """
+        self.rich_console.print(
+            f"[bold blue]📦 Loading manifest:[/bold blue] {manifest_file}"
+        )
+        manifest = self.load_build_manifest(manifest_file)
+        built_images = manifest.get("built_images", {})
+        built_models = manifest.get("built_models", {})
+        self._merge_manifest_context(manifest)
+
+        planned_runs = []
+        for image_name, build_info in built_images.items():
+            model_info = built_models.get(image_name, {})
+            if not model_info:
+                self.rich_console.print(
+                    f"[yellow]⚠️  No model info for {image_name}, skipping[/yellow]"
+                )
+                continue
+            run_image = self._planned_run_image(image_name, build_info, model_info)
+            results = self.run_container(
+                model_info=model_info,
+                docker_image=run_image,
+                build_info=build_info,
+                keep_alive=keep_alive,
+                tools_json_file=tools_json_file,
+                dry_run=True,
+            )
+            command = results.get("docker_run_cmd", "")
+            if command:
+                build_info["run_command"] = command
+            planned_runs.append(
+                {
+                    "model": model_info["name"],
+                    "image": run_image,
+                    "docker_run_cmd": command,
+                }
+            )
+
+        first_command = next(
+            (p["docker_run_cmd"] for p in planned_runs if p["docker_run_cmd"]), ""
+        )
+        if first_command:
+            manifest["docker_run_cmd"] = first_command
+        with open(manifest_file, "w") as f:
+            json.dump(manifest, f, indent=2)
+        return {"planned_runs": planned_runs}
+
     def run_models_from_manifest(
         self,
         manifest_file: str,
@@ -3582,17 +3718,7 @@ class ContainerRunner:
         built_images = manifest.get("built_images", {})
         built_models = manifest.get("built_models", {})
 
-        # Load deployment_config from manifest for GPU resolution
-        if "deployment_config" in manifest and not self.additional_context:
-            self.additional_context = {
-                "deployment_config": manifest["deployment_config"]
-            }
-        # Merge manifest context (e.g. skip_perf_collection for multi-node SLURM aggregation)
-        if "context" in manifest and isinstance(manifest["context"], dict):
-            self.additional_context = {
-                **(self.additional_context or {}),
-                **manifest["context"],
-            }
+        self._merge_manifest_context(manifest)
 
         if not built_images:
             self.rich_console.print("[yellow]⚠️  No images found in manifest[/yellow]")

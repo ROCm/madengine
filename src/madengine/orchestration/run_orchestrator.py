@@ -228,6 +228,10 @@ class RunOrchestrator:
                 force_mirrorlocal=getattr(self.args, "force_mirror_local", False),
             )
 
+    def _is_dry_run(self) -> bool:
+        """Whether this is a ``--dry-run``; strict, since tests pass mock args."""
+        return getattr(self.args, "dry_run", False) is True
+
     def execute(
         self,
         manifest_file: Optional[str] = None,
@@ -266,7 +270,10 @@ class RunOrchestrator:
 
         # Track session start for filtering current run results
         # The marker file is automatically saved in same directory as perf.csv
-        session_start_row = self.session_tracker.start_session()
+        # A dry-run writes no perf rows, so it has no session to track.
+        session_start_row = (
+            None if self._is_dry_run() else self.session_tracker.start_session()
+        )
 
         try:
             # Check for MAD_CONTAINER_IMAGE (local image mode)
@@ -400,6 +407,21 @@ class RunOrchestrator:
             )
 
             # Step 4: Execute based on target
+            if self._is_dry_run():
+                if target not in ("local", "docker"):
+                    raise ConfigurationError(
+                        f"--dry-run plans local Docker runs only, not '{target}'",
+                        context=create_error_context(
+                            operation="dry_run",
+                            component="RunOrchestrator",
+                        ),
+                        suggestions=[
+                            "Drop the k8s/slurm/bare_metal keys from the "
+                            "additional context to plan a local Docker run",
+                        ],
+                    )
+                return self._plan_local(manifest_file)
+
             try:
                 if target == "bare_metal":
                     results = self._execute_bare_metal(manifest_file, timeout)
@@ -665,7 +687,7 @@ class RunOrchestrator:
         with open(manifest_file, "r") as f:
             manifest = json.load(f)
 
-        if manifest.get("dry_run"):
+        if manifest.get("dry_run") and not self._is_dry_run():
             raise ConfigurationError(
                 f"{manifest_file} was written by 'madengine build --dry-run': "
                 "its images were never built, so it cannot be run",
@@ -673,7 +695,10 @@ class RunOrchestrator:
                     operation="load_manifest",
                     component="RunOrchestrator",
                 ),
-                suggestions=["Run 'madengine build' without --dry-run first"],
+                suggestions=[
+                    "Run 'madengine build' without --dry-run first",
+                    "Or pass --dry-run to plan the run without executing it",
+                ],
             )
 
         print(f"Loaded manifest with {len(manifest.get('built_images', {}))} images")
@@ -777,10 +802,15 @@ class RunOrchestrator:
 
         check_gpu_memory_free(tool_manager, timeout_s=timeout_s)
 
-    def _execute_local(self, manifest_file: str, timeout: int) -> Dict:
-        """Execute locally using container_runner."""
-        self.rich_console.print("[cyan]Executing locally...[/cyan]\n")
+    def _prepare_local_run(self, manifest_file: str) -> Dict:
+        """Prepare a local run: runtime context, manifest context, GPU filtering.
 
+        Shared by ``_execute_local`` and ``_plan_local``, so a dry-run sees the
+        same context a real run would.
+
+        Returns:
+            The credentials loaded for the run.
+        """
         # Load manifest first to check if we have Docker images
         with open(manifest_file, "r") as f:
             manifest = json.load(f)
@@ -798,9 +828,6 @@ class RunOrchestrator:
 
         # Show node info
         self._show_node_info()
-
-        # Import from execution layer
-        from madengine.execution.container_runner import ContainerRunner
 
         # Load credentials
         credentials = load_credentials()
@@ -959,6 +986,50 @@ class RunOrchestrator:
             )
             self.rich_console.print(f"[red]Traceback: {traceback.format_exc()}[/red]")
             self.rich_console.print("[yellow]Proceeding with all images[/yellow]\n")
+
+        return credentials
+
+    def _plan_local(self, manifest_file: str) -> Dict:
+        """Record the ``docker run`` command of each model; start nothing."""
+        self.rich_console.print("[cyan]Planning local run (dry-run)...[/cyan]\n")
+        credentials = self._prepare_local_run(manifest_file)
+
+        from madengine.execution.container_runner import ContainerRunner
+
+        runner = ContainerRunner(
+            self.context,
+            self.data,
+            self.console,
+            live_output=getattr(self.args, "live_output", False),
+            additional_context=self.additional_context,
+        )
+        runner.set_credentials(credentials)
+        # The package's own tools.json: scripts/common is only populated by
+        # _copy_scripts, which a dry-run does not do.
+        tools_json = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "scripts",
+            "common",
+            "tools.json",
+        )
+        results = runner.plan_run_commands(
+            manifest_file,
+            keep_alive=getattr(self.args, "keep_alive", False) is True,
+            tools_json_file=tools_json,
+        )
+        results["dry_run"] = True
+        results["manifest_file"] = manifest_file
+        self.rich_console.print(
+            f"\n[green]✓ Planned {len(results['planned_runs'])} run(s)[/green]"
+        )
+        return results
+
+    def _execute_local(self, manifest_file: str, timeout: int) -> Dict:
+        """Execute locally using container_runner."""
+        self.rich_console.print("[cyan]Executing locally...[/cyan]\n")
+        credentials = self._prepare_local_run(manifest_file)
+
+        from madengine.execution.container_runner import ContainerRunner
 
         # Copy scripts
         self._copy_scripts()

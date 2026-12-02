@@ -214,6 +214,7 @@ class TestRunRefusesDryRunManifest:
         manifest.write_text(json.dumps({"dry_run": True, "built_images": {}}))
         orch = object.__new__(RunOrchestrator)
         orch.additional_context = {}
+        orch.args = Namespace(dry_run=False)
 
         with pytest.raises(ConfigurationError, match="dry-run"):
             orch._load_and_merge_manifest(str(manifest))
