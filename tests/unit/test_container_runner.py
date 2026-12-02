@@ -446,6 +446,7 @@ class TestRunContainerSkipModelRun:
         sh_side_effect=None,
         docker_options=None,
         gather_system_env_details=None,
+        docker_run_cmd="docker run ci-dummy",
         **kwargs,
     ):
         """Call run_container with all the infrastructure mocked away.
@@ -493,7 +494,7 @@ class TestRunContainerSkipModelRun:
              patch("madengine.execution.container_runner.update_perf_super_json"), \
              patch("madengine.execution.container_runner.update_perf_super_csv"), \
              patch.object(Docker, "__init__", side_effect=capture_docker_init), \
-             patch.object(Docker, "docker_run_cmd", "docker run ci-dummy", create=True), \
+             patch.object(Docker, "docker_run_cmd", docker_run_cmd, create=True), \
              patch.object(Docker, "sh", side_effect=sh_side_effect or _record_sh), \
              patch.object(Docker, "__del__", return_value=None), \
              patch("builtins.open", mock_open(read_data="")):
@@ -547,6 +548,51 @@ class TestRunContainerSkipModelRun:
         assert any(
             "run.sh" in c and "cd " in c for c in docker_sh_calls
         ), f"Model script was not executed: {docker_sh_calls}"
+
+
+class TestRecordedRunCmdIsRedacted:
+    """The docker run command saved with a run must not carry secret values.
+
+    Context copies every MAD_SECRETS_* environment variable into docker_env_vars,
+    so the real command has ``--env MAD_SECRETS_HFTOKEN=<token>``. The result
+    dict feeds build_manifest.json and the run summary, which CI archives.
+    """
+
+    _make_runner = TestRunContainerSkipModelRun._make_runner
+    _run_container_with_mocks = TestRunContainerSkipModelRun._run_container_with_mocks
+
+    MODEL = {
+        "name": "dummy",
+        "scripts": "scripts/dummy/run.sh",
+        "args": "",
+        "n_gpus": "1",
+        "tags": [],
+    }
+
+    def _recorded(self, docker_run_cmd):
+        return self._run_container_with_mocks(
+            self._make_runner(),
+            dict(self.MODEL),
+            [],
+            docker_run_cmd=docker_run_cmd,
+            skip_model_run=True,
+            keep_alive=True,
+        )["docker_run_cmd"]
+
+    def test_secret_value_is_masked_in_the_recorded_command(self):
+        recorded = self._recorded(
+            "docker run -t -d --env MAD_SECRETS_HFTOKEN=hf_abcdef123456 "
+            "--env KEEP=1 ci-dummy cat"
+        )
+
+        assert "hf_abcdef123456" not in recorded
+        assert "MAD_SECRETS_HFTOKEN=***REDACTED***" in recorded
+        assert "--env KEEP=1" in recorded
+
+    def test_command_without_secrets_is_recorded_unchanged(self):
+        command = "docker run -t -d --env MAD_MODEL_NAME='dummy' ci-dummy cat"
+
+        assert self._recorded(command) == command
 
 
 class TestContainerFusePrivileges:

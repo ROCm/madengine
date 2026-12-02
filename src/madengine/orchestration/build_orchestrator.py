@@ -246,6 +246,24 @@ class BuildOrchestrator:
             DiscoveryError: If model discovery fails
             BuildError: If Docker build fails
         """
+        # --dry-run only plans a local Docker build. These modes would still pull,
+        # submit jobs or create environments, so refuse them rather than half-run.
+        # `is True`: tests pass MagicMock args, whose attributes are truthy.
+        if getattr(self.args, "dry_run", False) is True and (
+            use_image or build_on_compute
+        ):
+            raise ConfigurationError(
+                "--dry-run cannot be combined with --use-image or --build-on-compute",
+                context=create_error_context(
+                    operation="build",
+                    component="BuildOrchestrator",
+                ),
+                suggestions=[
+                    "--use-image has no build to plan; drop --dry-run",
+                    "--build-on-compute submits a job; drop --dry-run",
+                ],
+            )
+
         # --use-image and --build-on-compute are mutually exclusive
         if use_image and build_on_compute:
             raise ConfigurationError(
@@ -265,6 +283,16 @@ class BuildOrchestrator:
         from madengine.orchestration.platform import resolve_context_platform
 
         if resolve_context_platform(self.additional_context) == "bare_metal":
+            if getattr(self.args, "dry_run", False) is True:
+                raise ConfigurationError(
+                    "--dry-run is not supported with platform bare_metal: "
+                    "that build creates conda environments",
+                    context=create_error_context(
+                        operation="build",
+                        component="BuildOrchestrator",
+                    ),
+                    suggestions=["Drop --dry-run, or use the Docker platform"],
+                )
             return self._execute_bare_metal_build(manifest_output=manifest_output)
 
         # Handle pre-built image mode
@@ -397,6 +425,7 @@ class BuildOrchestrator:
                 self.context,
                 self.console,
                 live_output=getattr(self.args, "live_output", False),
+                dry_run=getattr(self.args, "dry_run", False) is True,
             )
             self._warn_if_mad_arch_unresolved_for_dockerfiles(models, builder)
 

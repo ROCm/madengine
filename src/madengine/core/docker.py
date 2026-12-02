@@ -102,38 +102,16 @@ class Docker:
             print(f"✓ Cleaned up existing container '{container_name}'")
 
         # run docker command
-        command = "docker run -t -d "
-        # Conditionally add -u flag if not already present in dockerOpts
-        if "-u " not in dockerOpts:
-            command += f"-u {self.userid}:{self.groupid} "
-        command += dockerOpts + " "
-
-        # add mounts
-        if mounts is not None:
-            for mount in mounts:
-                quoted_mount = shlex.quote(mount)
-                command += "-v " + quoted_mount + ":" + quoted_mount + " "
-
-        # add current working directory
-        command += "-v " + shlex.quote(cwd) + ":/myworkspace/ "
-
-        # add envVars
-        _env_key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-        if envVars is not None:
-            for evar in envVars.keys():
-                if not _env_key_re.match(evar):
-                    raise ValueError(f"Invalid environment variable name: {evar!r}")
-                command += "-e " + evar + "=" + shlex.quote(str(envVars[evar])) + " "
-
-        # Label the container so `madengine cleanup` can find it later even if
-        # this process died before it could record anything.
-        command += (
-            f"--label {lifecycle.LABEL_SESSION}={shlex.quote(lifecycle.session_id())} "
-            f"--label {lifecycle.LABEL_OWNER_PID}={os.getpid()} "
+        command = self.compose_run_prefix(
+            image,
+            container_name,
+            dockerOpts,
+            self.userid,
+            self.groupid,
+            cwd,
+            mounts=mounts,
+            env_vars=envVars,
         )
-        command += "--workdir /myworkspace/ "
-        command += "--name " + shlex.quote(container_name) + " "
-        command += shlex.quote(image) + " "
 
         try:
             if keep_alive:
@@ -153,6 +131,118 @@ class Docker:
             # even when the id was never resolved.
             self.close()
             raise
+
+    @staticmethod
+    def compose_run_prefix(
+        image: str,
+        container_name: str,
+        docker_opts: str,
+        userid: str,
+        groupid: str,
+        cwd: str,
+        mounts: typing.Optional[typing.List] = None,
+        env_vars: typing.Optional[typing.Dict] = None,
+    ) -> str:
+        """Compose a ``docker run`` line, up to but excluding the container command.
+
+        Pure: it starts nothing. ``__init__`` runs exactly this string, and
+        ``compose_run_command`` appends the container command to it, so a dry run
+        and a real start cannot drift apart.
+
+        Args:
+            image (str): The docker image.
+            container_name (str): The container name.
+            docker_opts (str): The docker options.
+            userid (str): User id, used when ``docker_opts`` has no ``-u``.
+            groupid (str): Group id, used with ``userid``.
+            cwd (str): Host directory mounted at ``/myworkspace/``.
+            mounts (list): Paths mounted at the same location in the container.
+            env_vars (dict): Environment variables passed with ``-e``.
+
+        Returns:
+            str: The command prefix, ending with the image and a space.
+
+        Raises:
+            ValueError: If an environment variable name is not valid.
+        """
+        command = "docker run -t -d "
+        # Conditionally add -u flag if not already present in docker_opts
+        if "-u " not in docker_opts:
+            command += f"-u {userid}:{groupid} "
+        command += docker_opts + " "
+
+        # add mounts
+        if mounts is not None:
+            for mount in mounts:
+                quoted_mount = shlex.quote(mount)
+                command += "-v " + quoted_mount + ":" + quoted_mount + " "
+
+        # add current working directory
+        command += "-v " + shlex.quote(cwd) + ":/myworkspace/ "
+
+        # add env_vars
+        _env_key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        if env_vars is not None:
+            for evar in env_vars.keys():
+                if not _env_key_re.match(evar):
+                    raise ValueError(f"Invalid environment variable name: {evar!r}")
+                command += "-e " + evar + "=" + shlex.quote(str(env_vars[evar])) + " "
+
+        # Label the container so `madengine cleanup` can find it later even if
+        # this process died before it could record anything.
+        command += (
+            f"--label {lifecycle.LABEL_SESSION}={shlex.quote(lifecycle.session_id())} "
+            f"--label {lifecycle.LABEL_OWNER_PID}={os.getpid()} "
+        )
+        command += "--workdir /myworkspace/ "
+        command += "--name " + shlex.quote(container_name) + " "
+        command += shlex.quote(image) + " "
+        return command
+
+    @classmethod
+    def compose_run_command(
+        cls,
+        image: str,
+        container_name: str,
+        docker_opts: str,
+        userid: str,
+        groupid: str,
+        cwd: str,
+        mounts: typing.Optional[typing.List] = None,
+        env_vars: typing.Optional[typing.Dict] = None,
+        keep_alive: bool = False,
+    ) -> str:
+        """Compose the full ``docker run`` command ``__init__`` would execute.
+
+        Args:
+            image (str): The docker image.
+            container_name (str): The container name.
+            docker_opts (str): The docker options.
+            userid (str): User id, used when ``docker_opts`` has no ``-u``.
+            groupid (str): Group id, used with ``userid``.
+            cwd (str): Host directory mounted at ``/myworkspace/``.
+            mounts (list): Paths mounted at the same location in the container.
+            env_vars (dict): Environment variables passed with ``-e``.
+            keep_alive (bool): Run ``cat`` instead of the heartbeat watchdog.
+
+        Returns:
+            str: The command, with the container command appended.
+        """
+        command = cls.compose_run_prefix(
+            image,
+            container_name,
+            docker_opts,
+            userid,
+            groupid,
+            cwd,
+            mounts=mounts,
+            env_vars=env_vars,
+        )
+        if keep_alive:
+            return command + "cat "
+        return command + lifecycle.container_watchdog_command(
+            lifecycle.heartbeat_filename(container_name)
+        )
 
     def _start_with_watchdog(self, command: str) -> None:
         """Start the container under the heartbeat watchdog.

@@ -10,6 +10,7 @@ import os
 from typing import List, Optional
 
 import typer
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
@@ -45,6 +46,23 @@ from ..validators import (
     finalize_additional_context_dict,
     merge_additional_context_from_sources,
 )
+
+
+def _report_dry_run(summary: dict) -> None:
+    """Print what a dry-run planned and where it was recorded."""
+    planned = summary.get("planned_runs", [])
+    manifest_path = summary.get("manifest_file", "")
+    for item in planned:
+        console.print(f"[bold cyan]{escape(item['model'])}[/bold cyan]")
+        console.print(
+            escape(item["docker_run_cmd"] or "(no container command)"),
+            highlight=False,
+            soft_wrap=True,
+        )
+    console.print(
+        f"🧪 [bold green]Dry run: planned {len(planned)} run(s), nothing was "
+        f"started. Commands are in {escape(manifest_path)}[/bold green]"
+    )
 
 
 def run(
@@ -124,6 +142,17 @@ def run(
                 "instead of by tag. Fails immediately if the manifest has no digest "
                 "for an image. Equivalent to the 'require_pinned_image' "
                 "additional-context key."
+            ),
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Do not build or run anything. Write the docker build and docker run "
+                "commands into the build manifest. Hardware comes from the GPUs on "
+                "this host, or from --additional-context on a host without them."
             ),
         ),
     ] = False,
@@ -325,6 +354,7 @@ def run(
                 skip_model_run=skip_model_run,
                 require_pinned_image=require_pinned_image,
                 wait_for_gpu_memory=wait_for_gpu_memory,
+                dry_run=dry_run,
                 _separate_phases=True,
             )
 
@@ -348,6 +378,10 @@ def run(
                     timeout=timeout,
                 )
                 progress.update(task, description="Execution completed!")
+
+            if dry_run:
+                _report_dry_run(execution_summary)
+                raise typer.Exit(ExitCode.SUCCESS)
 
             # Display results summary
             display_results_table(execution_summary, "Execution Results")
@@ -437,6 +471,7 @@ def run(
                 skip_model_run=skip_model_run,
                 require_pinned_image=require_pinned_image,
                 wait_for_gpu_memory=wait_for_gpu_memory,
+                dry_run=dry_run,
                 _separate_phases=False,  # Full workflow uses .live.log (not .run.live.log)
             )
 
@@ -460,6 +495,10 @@ def run(
                     timeout=timeout,
                 )
                 progress.update(task, description="Workflow completed!")
+
+            if dry_run:
+                _report_dry_run(execution_summary)
+                raise typer.Exit(ExitCode.SUCCESS)
 
             # Load build summary from generated manifest
             with open(manifest_output, "r") as f:
