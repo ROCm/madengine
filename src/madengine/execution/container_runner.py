@@ -1908,7 +1908,14 @@ class ContainerRunner:
                             keep_alive=keep_alive,
                             console=self.console,
                         )
-                        run_results["docker_run_cmd"] = model_docker.docker_run_cmd
+                        # Recorded for the manifest and run summary, which CI archives;
+                        # the real command has MAD_SECRETS_* values, so mask them.
+                        run_cmd = model_docker.docker_run_cmd
+                        run_results["docker_run_cmd"] = (
+                            redact_secrets(run_cmd)
+                            if isinstance(run_cmd, str)
+                            else run_cmd
+                        )
 
                         # Check user
                         whoami = model_docker.sh("whoami")
