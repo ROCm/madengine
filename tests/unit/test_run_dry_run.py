@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 
 from madengine.cli.app import app
 from madengine.core import lifecycle
+from madengine.core.context import Context
 from madengine.core.docker import Docker
 from madengine.core.errors import ConfigurationError
 from madengine.execution.container_runner import ContainerRunner
@@ -474,6 +475,96 @@ class TestRunDryRunEndToEnd:
 
         assert result.exit_code != 0
         assert not fake_docker.exists()
+
+
+class TestDryRunPlansForTheStatedHardware:
+    """A plan is for the hardware in --additional-context, not the machine it runs on."""
+
+    def _plan(self, tmp_path, monkeypatch, fake_docker, stated, host, skip):
+        work = tmp_path / "work"
+        shutil.copytree(FIXTURES / "dummy", work)
+        cards = json.loads((work / "models.json").read_text())
+        cards[0]["skip_gpu_arch"] = skip
+        (work / "models.json").write_text(json.dumps(cards))
+        monkeypatch.chdir(work)
+        hardware = json.loads(json.dumps(HARDWARE))
+        hardware["docker_env_vars"]["MAD_SYSTEM_GPU_ARCHITECTURE"] = stated
+        runner = CliRunner()
+        build = runner.invoke(
+            app,
+            [
+                "build",
+                "--tags",
+                "dummy",
+                "--dry-run",
+                "--manifest-output",
+                "m.json",
+                "--additional-context",
+                repr(hardware),
+            ],
+        )
+        assert build.exit_code == 0, build.stdout
+        with patch.object(Context, "get_system_gpu_architecture", return_value=host):
+            result = runner.invoke(
+                app,
+                [
+                    "run",
+                    "--manifest-file",
+                    "m.json",
+                    "--dry-run",
+                    "--additional-context",
+                    repr(hardware),
+                ],
+            )
+        return work, result
+
+    def test_the_machine_running_the_plan_does_not_decide_what_is_skipped(
+        self, tmp_path, monkeypatch, fake_docker
+    ):
+        # The card skips gfx942. The plan is for gfx950; this machine happens to be gfx942.
+        work, result = self._plan(
+            tmp_path,
+            monkeypatch,
+            fake_docker,
+            stated="gfx950",
+            host="gfx942",
+            skip="gfx942",
+        )
+
+        assert result.exit_code == 0, result.stdout
+        (image,) = json.loads((work / "m.json").read_text())["built_images"].values()
+        assert image["run_command"].startswith("docker run")
+
+    def test_a_card_that_skips_the_stated_hardware_is_not_planned(
+        self, tmp_path, monkeypatch, fake_docker
+    ):
+        work, result = self._plan(
+            tmp_path,
+            monkeypatch,
+            fake_docker,
+            stated="gfx942",
+            host="gfx950",
+            skip="gfx942",
+        )
+
+        assert result.exit_code == 0, result.stdout
+        assert json.loads((work / "m.json").read_text())["built_images"] == {}
+
+    def test_a_skipped_card_leaves_no_perf_csv_behind(
+        self, tmp_path, monkeypatch, fake_docker
+    ):
+        work, result = self._plan(
+            tmp_path,
+            monkeypatch,
+            fake_docker,
+            stated="gfx942",
+            host="gfx950",
+            skip="gfx942",
+        )
+
+        assert result.exit_code == 0, result.stdout
+        assert not (work / "perf.csv").exists()
+        assert not (work / "perf_entry.csv").exists()
 
 
 class TestRunCli:

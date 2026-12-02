@@ -232,6 +232,21 @@ class RunOrchestrator:
         """Whether this is a ``--dry-run``; strict, since tests pass mock args."""
         return getattr(self.args, "dry_run", False) is True
 
+    def _runtime_gpu_arch(self) -> str:
+        """The architecture local runs are filtered for.
+
+        A dry run plans for the hardware ``--additional-context`` states
+        (``docker_env_vars.MAD_SYSTEM_GPU_ARCHITECTURE``), not for the machine
+        it happens to run on; without a stated one it probes like a real run.
+        """
+        if self._is_dry_run():
+            stated = self.context.ctx.get("docker_env_vars", {}).get(
+                "MAD_SYSTEM_GPU_ARCHITECTURE"
+            )
+            if stated:
+                return stated
+        return self.context.get_system_gpu_architecture()
+
     def execute(
         self,
         manifest_file: Optional[str] = None,
@@ -918,7 +933,7 @@ class RunOrchestrator:
         try:
             # Always filter by runtime GPU compatibility (both Docker and bare-metal)
             runtime_gpu_vendor = self.context.get_gpu_vendor()
-            runtime_gpu_arch = self.context.get_system_gpu_architecture()
+            runtime_gpu_arch = self._runtime_gpu_arch()
             print(f"Runtime GPU vendor: {runtime_gpu_vendor}")
             print(f"Runtime GPU architecture detected: {runtime_gpu_arch}")
 
@@ -955,7 +970,7 @@ class RunOrchestrator:
             print(f"Filtered to {len(compatible_images)} compatible images\n")
 
             # Filter by skip_gpu_arch from model definitions (applies to both Docker and bare-metal)
-            runtime_gpu_arch = self.context.get_system_gpu_architecture()
+            runtime_gpu_arch = self._runtime_gpu_arch()
             if "built_models" in manifest and compatible_images:
                 self.rich_console.print(
                     "[cyan]Checking skip_gpu_arch model restrictions...[/cyan]"
@@ -1707,7 +1722,8 @@ class RunOrchestrator:
             self.rich_console.print(
                 f"[yellow]  Skipping model {model_name} as it is not supported on {gpu_arch} architecture.[/yellow]"
             )
-            self._write_skipped_status(model_name, image_info, gpu_arch)
+            if not self._is_dry_run():
+                self._write_skipped_status(model_name, image_info, gpu_arch)
         return compatible_images
 
     def _resolve_slurm_gpu_arch(self, slurm_config: Dict) -> Optional[str]:
