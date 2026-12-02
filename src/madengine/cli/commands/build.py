@@ -17,19 +17,62 @@ try:
 except ImportError:
     from typing_extensions import Annotated  # Python 3.8
 
-from madengine.orchestration.build_orchestrator import BuildOrchestrator
 from madengine.core.errors import BuildError, ConfigurationError, DiscoveryError
+from madengine.orchestration.build_orchestrator import BuildOrchestrator
 
-from ..constants import ExitCode, DEFAULT_MANIFEST_FILE
+from ..constants import DEFAULT_MANIFEST_FILE, ExitCode
 from ..utils import (
     console,
+    create_args_namespace,
+    display_results_table,
+    save_summary_with_feedback,
     setup_logging,
     split_comma_separated_tags,
-    create_args_namespace,
-    save_summary_with_feedback,
-    display_results_table,
 )
-from ..validators import validate_additional_context, process_batch_manifest, process_batch_manifest_entries
+from ..validators import (
+    process_batch_manifest,
+    process_batch_manifest_entries,
+    validate_additional_context,
+)
+
+
+def _image_build_of(key: str, model: dict, images: dict) -> Optional[dict]:
+    """The built_images entry of a built_models entry, however the build path keyed them:
+    a local build keys both by the image name (the card has no image field), the prebuilt
+    (--use-image) and build-on-compute paths by the model name."""
+    for candidate in (key, model.get("docker_image"), model.get("image"), model.get("name")):
+        if candidate and isinstance(images.get(candidate), dict):
+            return images[candidate]
+    return None
+
+
+def write_emitted_configs(manifest_file: str, out_dir: str) -> int:
+    """Each built multinode card's configuration file (slurm_multi_env.emit_config), recorded in
+    the manifest. Returns how many were written."""
+    from pathlib import Path
+
+    from madengine.deployment.slurm_multi_env import emit_config
+
+    with open(manifest_file) as f:
+        manifest = json.load(f)
+    n = 0
+    images = manifest.get("built_images") or {}
+    for key, model in (manifest.get("built_models") or {}).items():
+        image_build = _image_build_of(key, model, images)
+        card = model
+        env = model.get("env_vars") or {}
+        if image_build and not (model.get("docker_image") or env.get("DOCKER_IMAGE_NAME")):
+            # A local build records the image only as the entry's key / build entry.
+            image = image_build.get("registry_image") or image_build.get("docker_image")
+            if image:
+                card = dict(model, docker_image=image)
+        got = emit_config(card, Path(out_dir), image_build)
+        if got:
+            model["emitted_config"] = got
+            n += 1
+    with open(manifest_file, "w") as f:
+        json.dump(manifest, f, indent=2)
+    return n
 
 
 def build(
@@ -40,9 +83,9 @@ def build(
     target_archs: Annotated[
         List[str],
         typer.Option(
-            "--target-archs", 
-            "-a", 
-            help="Target GPU architectures to build for (e.g., gfx908,gfx90a,gfx942). If not specified, builds single image with MAD_SYSTEM_GPU_ARCHITECTURE from additional_context or detected GPU architecture."
+            "--target-archs",
+            "-a",
+            help="Target GPU architectures to build for (e.g., gfx908,gfx90a,gfx942). If not specified, builds single image with MAD_SYSTEM_GPU_ARCHITECTURE from additional_context or detected GPU architecture.",
         ),
     ] = [],
     registry: Annotated[
@@ -68,7 +111,14 @@ def build(
         bool,
         typer.Option(
             "--build-on-compute",
-            help="Build Docker images on SLURM compute node instead of login node"
+            help="Build Docker images on SLURM compute node instead of login node",
+        ),
+    ] = False,
+    explain: Annotated[
+        bool,
+        typer.Option(
+            "--explain",
+            help="Print the Dockerfile and resolved image_spec plan for each model, without building",
         ),
     ] = False,
     additional_context: Annotated[
@@ -82,7 +132,18 @@ def build(
         typer.Option(
             "--additional-context-file",
             "-f",
-            help="File containing additional context JSON",
+            help="File containing additional context JSON; --additional-context is deep-merged over it",
+        ),
+    ] = None,
+    config: Annotated[
+        Optional[List[str]],
+        typer.Option(
+            "--config",
+            help=(
+                "YAML config file and/or Hydra overrides "
+                "(e.g., --config my_job.yaml, --config scheduler=slurm --config launcher=torchrun). "
+                "Cannot be combined with --additional-context or --additional-context-file."
+            ),
         ),
     ] = None,
     clean_docker_cache: Annotated[
@@ -97,6 +158,16 @@ def build(
         Optional[str],
         typer.Option(
             "--summary-output", "-s", help="Output file for build summary JSON"
+        ),
+    ] = None,
+    emit_config: Annotated[
+        Optional[str],
+        typer.Option(
+            "--emit-config",
+            help="Also write each multinode card's configuration in its generalized form under this "
+                 "directory (MAD's emit.py: the card on the shared layers, its image as a spec over "
+                 "compat; what compat lacks merged into DIR/compat/rocm.yaml) and record it in the "
+                 "manifest (built_models.<card>.emitted_config). With --use-image nothing is built.",
         ),
     ] = None,
     live_output: Annotated[
@@ -118,20 +189,56 @@ def build(
     # Process tags to handle comma-separated values
     # Supports both: --tags dummy --tags multi AND --tags dummy,multi
     processed_tags = split_comma_separated_tags(tags)
-    
+
+    # --config is mutually exclusive with --additional-context and --additional-context-file
+    if config:
+        if additional_context and additional_context.strip() not in ("", "{}"):
+            console.print(
+                "[red]Error:[/red] --config cannot be used together with --additional-context. "
+                "Use one or the other.",
+                style="bold",
+            )
+            raise typer.Exit(code=ExitCode.INVALID_ARGS.value)
+        if additional_context_file:
+            console.print(
+                "[red]Error:[/red] --config cannot be used together with --additional-context-file. "
+                "Use one or the other.",
+                style="bold",
+            )
+            raise typer.Exit(code=ExitCode.INVALID_ARGS.value)
+
+        from madengine.config import load_config
+
+        config_ctx, config_meta = load_config(config)
+
+        model_meta = config_meta.get("model") or {}
+        build_meta = config_meta.get("build") or {}
+        if not processed_tags and model_meta.get("tags"):
+            processed_tags = model_meta["tags"]
+        if not registry and build_meta.get("registry"):
+            registry = build_meta["registry"]
+        if not target_archs and build_meta.get("target_archs"):
+            target_archs = build_meta["target_archs"]
+        if manifest_output == DEFAULT_MANIFEST_FILE and build_meta.get(
+            "manifest_output"
+        ):
+            manifest_output = build_meta["manifest_output"]
+        if not live_output and config_meta.get("live_output"):
+            live_output = True
+        if summary_output is None and config_meta.get("summary_output"):
+            summary_output = config_meta["summary_output"]
+        if not clean_docker_cache and config_ctx.get("docker_clean_cache"):
+            clean_docker_cache = True
+
+        additional_context = repr(config_ctx)
+        additional_context_file = None
+
     # Validate mutually exclusive options
     if batch_manifest and processed_tags:
         console.print(
             "❌ [bold red]Error: Cannot specify both --batch-manifest and --tags options[/bold red]"
         )
         raise typer.Exit(ExitCode.INVALID_ARGS)
-    
-    if additional_context_file and additional_context!="{}":
-        console.print(
-            "❌ [bold red]Error: Cannot specify both --additional-context-file and --additional-context options[/bold red]"
-        )
-        raise typer.Exit(ExitCode.INVALID_ARGS)
-
     if use_image and registry:
         console.print(
             "❌ [bold red]Error: Cannot specify both --use-image and --registry options[/bold red]\n"
@@ -236,6 +343,10 @@ def build(
             build_on_compute=build_on_compute,
         )
 
+        if explain:
+            BuildOrchestrator(args).explain()
+            raise typer.Exit(ExitCode.SUCCESS)
+
         # Initialize orchestrator in build-only mode
         with Progress(
             SpinnerColumn(),
@@ -243,13 +354,13 @@ def build(
             console=console,
         ) as progress:
             task = progress.add_task("Initializing build orchestrator...", total=None)
-            
+
             # Use new BuildOrchestrator
             orchestrator = BuildOrchestrator(args)
             progress.update(task, description="Building models...")
 
             # Execute build workflow
-            manifest_file = orchestrator.execute(
+            orchestrator.execute(
                 registry=registry,
                 clean_cache=clean_docker_cache,
                 manifest_output=manifest_output,
@@ -257,12 +368,16 @@ def build(
                 use_image=use_image,
                 build_on_compute=build_on_compute,
             )
-            
+
             # Load build summary for display
-            with open(manifest_output, 'r') as f:
+            with open(manifest_output, "r") as f:
                 manifest = json.load(f)
                 build_summary = manifest.get("summary", {})
-            
+
+            if emit_config:
+                emitted = write_emitted_configs(manifest_output, emit_config)
+                console.print(f"[cyan]Configurations written for {emitted} card(s) under {emit_config}[/cyan]")
+
             progress.update(task, description="Build completed!")
 
         # Handle batch manifest post-processing
@@ -285,7 +400,21 @@ def build(
         # Check results and exit with appropriate code
         failed_builds = len(build_summary.get("failed_builds", []))
         successful_builds = len(build_summary.get("successful_builds", []))
-        
+        failed_pushes = build_summary.get("failed_pushes", [])
+
+        if failed_pushes:
+            # Built but not pushed: a run would reference a local-only image.
+            console.print(
+                f"💥 [bold red]{len(failed_pushes)} image(s) failed to push "
+                f"to registry {registry}[/bold red]"
+            )
+            for failure in failed_pushes:
+                console.print(
+                    f"  [red]• {failure.get('docker_image')}: "
+                    f"{failure.get('error')}[/red]"
+                )
+            raise typer.Exit(ExitCode.BUILD_FAILURE)
+
         if failed_builds == 0:
             console.print(
                 "🎉 [bold green]All builds completed successfully![/bold green]"
@@ -303,9 +432,7 @@ def build(
             raise typer.Exit(ExitCode.BUILD_FAILURE)  # Non-zero exit for CI/CD
         else:
             # All failed
-            console.print(
-                f"💥 [bold red]All builds failed[/bold red]"
-            )
+            console.print("💥 [bold red]All builds failed[/bold red]")
             raise typer.Exit(ExitCode.BUILD_FAILURE)
 
     except typer.Exit:
@@ -313,52 +440,52 @@ def build(
     except BuildError as e:
         # Specific build error handling
         console.print(f"💥 [bold red]Build error: {e}[/bold red]")
-        if hasattr(e, 'suggestions') and e.suggestions:
+        if hasattr(e, "suggestions") and e.suggestions:
             console.print("\n💡 [cyan]Suggestions:[/cyan]")
             for suggestion in e.suggestions:
                 console.print(f"  • {suggestion}")
         raise typer.Exit(ExitCode.BUILD_FAILURE)
-        
+
     except ConfigurationError as e:
         # Configuration errors
         console.print(f"⚙️  [bold red]Configuration error: {e}[/bold red]")
-        if hasattr(e, 'suggestions') and e.suggestions:
+        if hasattr(e, "suggestions") and e.suggestions:
             console.print("\n💡 [cyan]Suggestions:[/cyan]")
             for suggestion in e.suggestions:
                 console.print(f"  • {suggestion}")
         raise typer.Exit(ExitCode.INVALID_ARGS)
-        
+
     except DiscoveryError as e:
         # Model discovery errors
         console.print(f"🔍 [bold red]Discovery error: {e}[/bold red]")
         console.print("💡 Check MODEL_DIR or models.json configuration")
         raise typer.Exit(ExitCode.FAILURE)
-        
+
     except KeyboardInterrupt:
         console.print("\n🛑 [yellow]Build cancelled by user[/yellow]")
         raise typer.Exit(ExitCode.FAILURE)
-        
+
     except PermissionError as e:
         console.print(f"🔒 [bold red]Permission denied: {e}[/bold red]")
-        console.print("💡 Check file/directory permissions or run with appropriate privileges")
+        console.print(
+            "💡 Check file/directory permissions or run with appropriate privileges"
+        )
         raise typer.Exit(ExitCode.FAILURE)
-        
+
     except FileNotFoundError as e:
         console.print(f"📁 [bold red]File not found: {e}[/bold red]")
         console.print("💡 Check that all required files exist")
         raise typer.Exit(ExitCode.FAILURE)
-        
+
     except Exception as e:
         console.print(f"💥 [bold red]Unexpected error: {e}[/bold red]")
         if verbose:
             console.print_exception()
-        
-        from madengine.core.errors import handle_error, create_error_context
+
+        from madengine.core.errors import create_error_context, handle_error
+
         context = create_error_context(
-            operation="build",
-            phase="build",
-            component="build_command"
+            operation="build", phase="build", component="build_command"
         )
         handle_error(e, context=context)
         raise typer.Exit(ExitCode.FAILURE)
-
