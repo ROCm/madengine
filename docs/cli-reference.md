@@ -102,6 +102,7 @@ madengine build [OPTIONS]
 | `--use-image` | | TEXT | `None` | Skip Docker build and use a pre-built image. Pass an image name, or `auto` to resolve from model card's `DOCKER_IMAGE_NAME`. Mutually exclusive with `--registry` and `--build-on-compute` |
 | `--build-on-compute` | | FLAG | `False` | Build Docker images on a SLURM compute node and push to registry. Requires `--registry` |
 | `--explain` | | FLAG | `False` | Print the Dockerfile and resolved `image_spec` build plan for each selected model, then exit without building |
+| `--dry-run` | | FLAG | `False` | Write the build manifest with each model's `docker build` command (`build_command`), without building, pulling, logging in or pushing. The command is the one a real build runs. The manifest is marked `"dry_run": true` and `madengine run` refuses it. Not supported with `--use-image`, `--build-on-compute` or `platform: bare_metal` |
 | `--batch-manifest` | | TEXT | `None` | Input batch.json file for batch build mode |
 | `--additional-context` | `-c` | TEXT | `"{}"` | Additional context as JSON string |
 | `--additional-context-file` | `-f` | TEXT | `None` | File containing additional context JSON; `--additional-context` is merged over it key by key |
@@ -155,6 +156,9 @@ madengine build --tags model --use-image lmsysorg/sglang:v0.5.2rc1-rocm700-mi30x
 
 # Auto-detect image from model card's DOCKER_IMAGE_NAME
 madengine build --tags model --use-image auto
+
+# Record the docker build command in the manifest without building anything
+madengine build --tags model --dry-run
 
 # Build on SLURM compute node and push to registry
 madengine build --tags model --build-on-compute --registry docker.io/myorg

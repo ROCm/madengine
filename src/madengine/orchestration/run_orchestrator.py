@@ -665,6 +665,17 @@ class RunOrchestrator:
         with open(manifest_file, "r") as f:
             manifest = json.load(f)
 
+        if manifest.get("dry_run"):
+            raise ConfigurationError(
+                f"{manifest_file} was written by 'madengine build --dry-run': "
+                "its images were never built, so it cannot be run",
+                context=create_error_context(
+                    operation="load_manifest",
+                    component="RunOrchestrator",
+                ),
+                suggestions=["Run 'madengine build' without --dry-run first"],
+            )
+
         print(f"Loaded manifest with {len(manifest.get('built_images', {}))} images")
 
         # Merge deployment configs and context (runtime overrides build-time)

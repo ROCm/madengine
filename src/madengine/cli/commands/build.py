@@ -121,6 +121,17 @@ def build(
             help="Print the Dockerfile and resolved image_spec plan for each model, without building",
         ),
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Write build_manifest.json with each model's docker build command, "
+                "without building, pulling, logging in or pushing. The manifest is "
+                "marked dry_run and cannot be passed to 'madengine run'"
+            ),
+        ),
+    ] = False,
     additional_context: Annotated[
         str,
         typer.Option(
@@ -341,6 +352,7 @@ def build(
             batch_build_metadata=batch_build_metadata if batch_build_metadata else None,
             use_image=use_image,
             build_on_compute=build_on_compute,
+            dry_run=dry_run,
         )
 
         if explain:

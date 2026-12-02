@@ -66,7 +66,11 @@ class DockerBuilder:
     """Class responsible for building Docker images for models."""
 
     def __init__(
-        self, context: Context, console: Console = None, live_output: bool = False
+        self,
+        context: Context,
+        console: Console = None,
+        live_output: bool = False,
+        dry_run: bool = False,
     ):
         """Initialize the Docker Builder.
 
@@ -74,10 +78,13 @@ class DockerBuilder:
             context: The madengine context
             console: Optional console instance
             live_output: Whether to show live output
+            dry_run: Compose and record each ``docker build`` command without
+                building, pulling, logging in, or pushing anything
         """
         self.context = context
         self.console = console or Console(live_output=live_output)
         self.live_output = live_output
+        self.dry_run = dry_run
         self.rich_console = RichConsole()
         self.built_images = {}  # Track built images
         self.pushed_digests = {}  # registry_image -> digest recorded at push time
@@ -275,12 +282,14 @@ class DockerBuilder:
         # Replace / with _ in log file path (already done above, but keeping for safety)
         log_file_path = log_file_path.replace("/", "_")
 
+        action = "Planning (dry-run)" if self.dry_run else "Starting"
         self.rich_console.print(
-            f"\n[bold green]🔨 Starting Docker build for model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan]"
+            f"\n[bold green]🔨 {action} Docker build for model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan]"
         )
         print(f"📁 Dockerfile: {dockerfile}")
         print(f"🏷️  Target image: {docker_image}")
-        print(f"📝 Build log: {log_file_path}")
+        if not self.dry_run:
+            print(f"📝 Build log: {log_file_path}")
         self.rich_console.print(f"[dim]{'='*80}[/dim]")
 
         # Get docker context
@@ -362,6 +371,33 @@ class DockerBuilder:
             f"-t {shlex.quote(docker_image)} --pull -f {shlex.quote(dockerfile)} "
             f"{build_args} {shlex.quote(docker_context)}"
         )
+
+        if self.dry_run:
+            # Plan only. Everything above is shared with a real build, so this is
+            # the command a real build would run; nothing below runs (no login,
+            # build, digest lookup, size probe or log file).
+            print("🧪 Dry run, not building. Command:")
+            print(redact_secrets(build_command))
+            build_info = {
+                "model": model_info["name"],
+                "docker_image": docker_image,
+                "dockerfile": dockerfile,
+                "base_docker": self._resolve_base_docker(dockerfile, run_build_arg),
+                "docker_sha": "",
+                "build_duration": 0,
+                "build_command": redact_secrets(build_command),
+                "gpu_vendor": self._infer_gpu_vendor_from_dockerfile(dockerfile),
+                "dry_run": True,
+            }
+            if build_plan:
+                build_info["build_plan"] = build_plan.to_dict()
+                if overridden_args:
+                    build_info["build_plan"]["overridden_args"] = sorted(
+                        overridden_args
+                    )
+            self.built_images[docker_image] = build_info
+            self.built_models[docker_image] = model_info
+            return build_info
 
         # Execute build with log redirection
         with open(log_file_path, mode="w", buffering=1) as outlog:
@@ -501,6 +537,12 @@ class DockerBuilder:
         if not registry:
             print(f"No registry specified, image remains local: {docker_image}")
             return docker_image
+
+        if self.dry_run:
+            # Report the name a real push would use; log in to nothing, push nothing.
+            return explicit_registry_image or self._determine_registry_image_name(
+                docker_image, registry, credentials
+            )
 
         # Login to registry if credentials are provided
         if credentials:
@@ -710,6 +752,10 @@ class DockerBuilder:
 
         if push_failures:
             manifest["push_failures"] = push_failures
+
+        if self.dry_run:
+            # Its images were never built. `madengine run` refuses such a manifest.
+            manifest["dry_run"] = True
 
         with open(output_file, "w") as f:
             json.dump(manifest, f, indent=2)
