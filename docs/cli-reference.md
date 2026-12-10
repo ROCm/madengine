@@ -101,12 +101,15 @@ madengine build [OPTIONS]
 | `--registry` | `-r` | TEXT | `None` | Docker registry to push images to |
 | `--use-image` | | TEXT | `None` | Skip Docker build and use a pre-built image. Pass an image name, or `auto` to resolve from model card's `DOCKER_IMAGE_NAME`. Mutually exclusive with `--registry` and `--build-on-compute` |
 | `--build-on-compute` | | FLAG | `False` | Build Docker images on a SLURM compute node and push to registry. Requires `--registry` |
+| `--explain` | | FLAG | `False` | Print the Dockerfile and resolved `image_spec` build plan for each selected model, then exit without building |
+| `--dry-run` | | FLAG | `False` | Write the build manifest with each model's `docker build` command (`build_command`), without building, pulling, logging in or pushing. The command is the one a real build runs. The manifest is marked `"dry_run": true` and `madengine run` refuses it unless that run is itself `--dry-run`. Not supported with `--use-image`, `--build-on-compute` or `platform: bare_metal` |
 | `--batch-manifest` | | TEXT | `None` | Input batch.json file for batch build mode |
 | `--additional-context` | `-c` | TEXT | `"{}"` | Additional context as JSON string |
 | `--additional-context-file` | `-f` | TEXT | `None` | File containing additional context JSON; `--additional-context` is merged over it key by key |
 | `--config` | | TEXT | `None` | YAML config file and/or Hydra overrides (repeatable). Mutually exclusive with `--additional-context` / `--additional-context-file`. See [Configuration — YAML config](configuration.md#yaml-configuration-config). |
 | `--clean-docker-cache` | | FLAG | `False` | Rebuild images without using cache |
 | `--manifest-output` | `-m` | TEXT | `build_manifest.json` | Output file for build manifest |
+| `--emit-config` | | TEXT | | Also write each multinode card's configuration in its generalized form under this directory (`<catalog>/<card>.yaml`, by the MAD checkout's `scripts/common/config/emit.py`: the card on the shared layers, its image as a spec over compat from the stack the build recorded); what compat lacks is merged into `DIR/compat/rocm.yaml` for the PR. Recorded in the manifest (`built_models.<card>.emitted_config`). With `--use-image` nothing is built |
 | `--summary-output` | `-s` | TEXT | `None` | Output file for build summary JSON |
 | `--live-output` | `-l` | FLAG | `False` | Print output in real-time |
 | `--verbose` | `-v` | FLAG | `False` | Enable verbose logging |
@@ -153,6 +156,9 @@ madengine build --tags model --use-image lmsysorg/sglang:v0.5.2rc1-rocm700-mi30x
 
 # Auto-detect image from model card's DOCKER_IMAGE_NAME
 madengine build --tags model --use-image auto
+
+# Record the docker build command in the manifest without building anything
+madengine build --tags model --dry-run
 
 # Build on SLURM compute node and push to registry
 madengine build --tags model --build-on-compute --registry docker.io/myorg
@@ -215,6 +221,22 @@ See [Batch Build Guide](batch-build.md) for details.
 
 ---
 
+### `madengine stack`
+
+Inspect workload image specs against the compatibility matrix; run from the
+MAD root or set `MODEL_DIR` to it. `SPEC` is a workload folder (`scripts/vllm`)
+or an `image_spec.yaml`.
+
+| Command | Description |
+|---------|-------------|
+| `stack show SPEC [-a GFX] [--dockerfile]` | Components in install order and why each is there, or the generated Dockerfile |
+| `stack check SPEC... [-a GFX]` | Compare each wheel's declared dependencies (METADATA) with the composed plan; exit 1 on a mismatch |
+| `stack diff SPEC_A SPEC_B [-a GFX]` | Components on which two workloads differ |
+| `stack infer IMAGE --base BASE [-o image_spec.yaml]` | Draft a spec from what an image added on top of its base, and list what compat has no build for (`--image-info`/`--base-info` take saved image_info JSON) |
+| `stack harvest INDEX [-p PROJECT] [--python cp312] [--metadata] [-o catalog.json]` | Every wheel in a PEP 503 index, following nested per-stack indexes, with ROCm/git/date provenance |
+
+---
+
 ### `run` - Execute Models
 
 Run models locally or deploy to Kubernetes/SLURM clusters.
@@ -241,6 +263,7 @@ madengine run [OPTIONS]
 | `--clean-docker-cache` | | FLAG | `False` | Rebuild images without using cache (full workflow) |
 | `--skip-model-run` | | FLAG | `False` | Skip the model script inside each container. The container still starts and `pre_scripts` still run; only the model script invocation is skipped (status reported as `SKIPPED`, exit code `0`). Combine with `--keep-alive` to leave a live container for manual exec. Ignored with a warning on SLURM/K8s targets. See [Usage — Skip model run](usage.md#skip-model-run-after-build). |
 | `--require-pinned-image` | | FLAG | `False` | Pull registry images by the `sha256` digest recorded in the build manifest (`repo@sha256:...`) instead of by tag, so a tag that moved between build and run fails loudly instead of silently running a different image. Fails immediately — with no tag fallback — if the manifest has no digest for an image. Equivalent to the `require_pinned_image` additional-context key. See [Configuration — Pinned image digests](configuration.md#pinned-image-digests). |
+| `--dry-run` | | FLAG | `False` | Build and run nothing. Record each model's `docker run` command in the manifest as `built_images.<image>.run_command` (and the first one as `docker_run_cmd`), using the same code a real run uses. No image is looked up, pulled or loaded, no container starts, and `perf.csv` is not written. With `--tags` the build is planned too (see `build --dry-run`); with `--manifest-file` it accepts a `build --dry-run` manifest. Hardware comes from this host's GPUs, or from `--additional-context` on a host without them (`gpu_vendor`, `docker_gpus`, `gpu_renderDs`, and `docker_env_vars` `MAD_GPU_VENDOR`, `MAD_SYSTEM_NGPUS`, `MAD_SYSTEM_GPU_ARCHITECTURE`, `MAD_SYSTEM_HIP_VERSION`, `MAD_SYSTEM_GPU_PRODUCT_NAME`, plus `host_os`, `ctx_test`, `is_wsl`, `numa_balancing`). Local Docker only. The command differs from a real run in two ways: `ROCM_PATH` is left out unless you set it (a real run finds it by probing the image), and the `--label madengine.session` / `owner_pid` values belong to the planning process. Secrets are masked. |
 | `--manifest-output` | | TEXT | `build_manifest.json` | Output file for build manifest (full workflow) |
 | `--summary-output` | `-s` | TEXT | `None` | Output file for summary JSON |
 | `--live-output` | `-l` | FLAG | `False` | Print output in real-time |
@@ -272,6 +295,9 @@ madengine run --tags dummy \
 
 # Run with pre-built images (manifest-based)
 madengine run --manifest-file build_manifest.json
+
+# Record the docker build and docker run commands without running anything
+madengine run --tags model --dry-run
 
 # Build in this invocation but skip executing containers (CI: images + manifest only)
 madengine run --tags model \

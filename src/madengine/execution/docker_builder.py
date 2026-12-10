@@ -32,6 +32,7 @@ from madengine.execution.dockerfile_utils import (
     is_target_arch_compatible_with_variable,
     parse_dockerfile_gpu_variables,
 )
+from madengine.execution import image_spec
 from madengine.utils.ops import PythonicTee
 
 
@@ -65,7 +66,11 @@ class DockerBuilder:
     """Class responsible for building Docker images for models."""
 
     def __init__(
-        self, context: Context, console: Console = None, live_output: bool = False
+        self,
+        context: Context,
+        console: Console = None,
+        live_output: bool = False,
+        dry_run: bool = False,
     ):
         """Initialize the Docker Builder.
 
@@ -73,10 +78,13 @@ class DockerBuilder:
             context: The madengine context
             console: Optional console instance
             live_output: Whether to show live output
+            dry_run: Compose and record each ``docker build`` command without
+                building, pulling, logging in, or pushing anything
         """
         self.context = context
         self.console = console or Console(live_output=live_output)
         self.live_output = live_output
+        self.dry_run = dry_run
         self.rich_console = RichConsole()
         self.built_images = {}  # Track built images
         self.pushed_digests = {}  # registry_image -> digest recorded at push time
@@ -97,6 +105,9 @@ class DockerBuilder:
         Returns:
             str: The context path.
         """
+        if image_spec.effective_image_spec(info, self.context.ctx):
+            # A generated Dockerfile copies from docker/ (patches, files): its context.
+            return "./docker"
         if "dockercontext" in info and info["dockercontext"] != "":
             return info["dockercontext"]
         dockerfile_hint = (info.get("dockerfile") or "").lower()
@@ -151,14 +162,16 @@ class DockerBuilder:
         except Exception:
             return None
 
-    def _resolve_base_docker(self, dockerfile: str) -> str:
+    def _resolve_base_docker(self, dockerfile: str, build_arg: typing.Optional[typing.Dict] = None) -> str:
         """Resolve the base image the Dockerfile builds ``FROM``.
 
-        Prefers a ``BASE_DOCKER`` override from ``docker_build_arg`` context,
+        Prefers a ``BASE_DOCKER`` override from ``docker_build_arg`` context, then a
+        ``BASE_IMAGE`` build arg,
         otherwise reads ``ARG BASE_DOCKER=`` from the Dockerfile.
 
         Args:
             dockerfile: Path to the Dockerfile.
+            build_arg: This build's resolved build args.
 
         Returns:
             str: The base image reference, or ``""`` if it cannot be determined.
@@ -168,6 +181,9 @@ class DockerBuilder:
             and "BASE_DOCKER" in self.context.ctx["docker_build_arg"]
         ):
             return str(self.context.ctx["docker_build_arg"]["BASE_DOCKER"])
+        given = {**(build_arg or {}), **self.context.ctx.get("docker_build_arg", {})}
+        if given.get("BASE_IMAGE"):
+            return str(given["BASE_IMAGE"])
         try:
             return str(
                 self.console.sh(
@@ -266,12 +282,14 @@ class DockerBuilder:
         # Replace / with _ in log file path (already done above, but keeping for safety)
         log_file_path = log_file_path.replace("/", "_")
 
+        action = "Planning (dry-run)" if self.dry_run else "Starting"
         self.rich_console.print(
-            f"\n[bold green]🔨 Starting Docker build for model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan]"
+            f"\n[bold green]🔨 {action} Docker build for model:[/bold green] [bold cyan]{model_info['name']}[/bold cyan]"
         )
         print(f"📁 Dockerfile: {dockerfile}")
         print(f"🏷️  Target image: {docker_image}")
-        print(f"📝 Build log: {log_file_path}")
+        if not self.dry_run:
+            print(f"📝 Build log: {log_file_path}")
         self.rich_console.print(f"[dim]{'='*80}[/dim]")
 
         # Get docker context
@@ -309,6 +327,32 @@ class DockerBuilder:
                 continue
             run_build_arg[card_arg] = card_value
 
+        # image_spec args are the lowest layer: card and context docker_build_arg
+        # (and multi-arch/cred args) still win, so existing overrides keep working.
+        build_plan = None
+        overridden_args = []
+        spec = image_spec.effective_image_spec(model_info, self.context.ctx)
+        if spec:
+            gpu_arch = run_build_arg.get(
+                "MAD_SYSTEM_GPU_ARCHITECTURE"
+            ) or self.context.ctx.get("docker_build_arg", {}).get(
+                "MAD_SYSTEM_GPU_ARCHITECTURE"
+            )
+            build_plan = image_spec.resolve(
+                spec,
+                self._infer_gpu_vendor_from_dockerfile(dockerfile),
+                gpu_arch,
+                name=model_info["name"],
+            )
+            for plan_arg, plan_value in build_plan.build_args.items():
+                if (
+                    plan_arg in self.context.ctx.get("docker_build_arg", {})
+                    or plan_arg in run_build_arg
+                ):
+                    overridden_args.append(plan_arg)
+                    continue
+                run_build_arg[plan_arg] = plan_value
+
         build_args = self.get_build_arg(run_build_arg)
 
         use_cache_str = "--no-cache" if clean_cache else ""
@@ -328,6 +372,33 @@ class DockerBuilder:
             f"{build_args} {shlex.quote(docker_context)}"
         )
 
+        if self.dry_run:
+            # Plan only. Everything above is shared with a real build, so this is
+            # the command a real build would run; nothing below runs (no login,
+            # build, digest lookup, size probe or log file).
+            print("🧪 Dry run, not building. Command:")
+            print(redact_secrets(build_command))
+            build_info = {
+                "model": model_info["name"],
+                "docker_image": docker_image,
+                "dockerfile": dockerfile,
+                "base_docker": self._resolve_base_docker(dockerfile, run_build_arg),
+                "docker_sha": "",
+                "build_duration": 0,
+                "build_command": redact_secrets(build_command),
+                "gpu_vendor": self._infer_gpu_vendor_from_dockerfile(dockerfile),
+                "dry_run": True,
+            }
+            if build_plan:
+                build_info["build_plan"] = build_plan.to_dict()
+                if overridden_args:
+                    build_info["build_plan"]["overridden_args"] = sorted(
+                        overridden_args
+                    )
+            self.built_images[docker_image] = build_info
+            self.built_models[docker_image] = model_info
+            return build_info
+
         # Execute build with log redirection
         with open(log_file_path, mode="w", buffering=1) as outlog:
             with redirect_stdout(
@@ -338,7 +409,7 @@ class DockerBuilder:
                 # registry. Log in when — and only when — there is no existing
                 # login to reuse, so an ambient `docker login` (e.g. an
                 # organisation access token) is left alone.
-                base_docker = self._resolve_base_docker(dockerfile)
+                base_docker = self._resolve_base_docker(dockerfile, run_build_arg)
                 base_registry = self._registry_of(base_docker)
                 if credentials and not has_ambient_docker_auth(base_registry):
                     login_to_registry(
@@ -404,6 +475,23 @@ class DockerBuilder:
         if image_size:
             build_info["image_size_bytes"] = image_size
 
+        if build_plan:
+            build_info["build_plan"] = build_plan.to_dict()
+            if overridden_args:
+                build_info["build_plan"]["overridden_args"] = sorted(overridden_args)
+        # Spec-built images record their stack at build time, so reading it is
+        # cheap. Hand-written Dockerfiles need a probe run, which is opt-in.
+        probe = bool(self.context.ctx.get("image_probe"))
+        if build_plan or probe:
+            info = image_spec.read_image_info(self.console, docker_image, probe)
+            if info:
+                build_info["image_info"] = info
+                # A hand-written Dockerfile's additions are the image less its base.
+                base_info = (image_spec.read_image_info(self.console, base_docker, probe)
+                             if not build_plan and base_docker else None)
+                if base_info:
+                    build_info["base_info"] = base_info
+
         # Store built image info
         self.built_images[docker_image] = build_info
 
@@ -449,6 +537,12 @@ class DockerBuilder:
         if not registry:
             print(f"No registry specified, image remains local: {docker_image}")
             return docker_image
+
+        if self.dry_run:
+            # Report the name a real push would use; log in to nothing, push nothing.
+            return explicit_registry_image or self._determine_registry_image_name(
+                docker_image, registry, credentials
+            )
 
         # Login to registry if credentials are provided
         if credentials:
@@ -624,6 +718,12 @@ class DockerBuilder:
             "credentials_required": credentials_required,
         }
 
+        # Keep a context-level image_spec so the manifest can rebuild the same stack.
+        if image_spec.SPEC_KEY in self.context.ctx:
+            manifest["context"][image_spec.SPEC_KEY] = self.context.ctx[
+                image_spec.SPEC_KEY
+            ]
+
         # Preserve tools configuration if present in context
         if "tools" in self.context.ctx:
             manifest["context"]["tools"] = self.context.ctx["tools"]
@@ -652,6 +752,10 @@ class DockerBuilder:
 
         if push_failures:
             manifest["push_failures"] = push_failures
+
+        if self.dry_run:
+            # Its images were never built. `madengine run` refuses such a manifest.
+            manifest["dry_run"] = True
 
         with open(output_file, "w") as f:
             json.dump(manifest, f, indent=2)
@@ -836,9 +940,23 @@ class DockerBuilder:
 
     def _get_dockerfiles_for_model(self, model_info: typing.Dict) -> typing.List[str]:
         """Get dockerfiles for a model."""
+        # A card with an image_spec builds the shared backend Dockerfile. Resolve
+        # it outside the try below so a bad spec fails the build, not just warns.
+        spec = image_spec.effective_image_spec(model_info, self.context.ctx)
+        prefix = (
+            image_spec.dockerfile_prefix(
+                spec,
+                self.context.ctx.get("docker_build_arg", {}).get(
+                    "MAD_SYSTEM_GPU_ARCHITECTURE"
+                ),
+                name=model_info["name"],
+            )
+            if spec
+            else model_info["dockerfile"]
+        )
         try:
             # Quote the dockerfile path to prevent shell injection
-            dockerfile_quoted = shlex.quote(model_info["dockerfile"])
+            dockerfile_quoted = shlex.quote(prefix)
             all_dockerfiles = self.console.sh(f"ls {dockerfile_quoted}.*").split("\n")
             # A card's dockerfile is a prefix for its own variants:
             # <prefix>.Dockerfile, <prefix>.<os>.<vendor>.Dockerfile, or a same-card
@@ -850,7 +968,7 @@ class DockerBuilder:
             # variants are kept.
             all_dockerfiles = [
                 f for f in all_dockerfiles
-                if _is_prefix_variant(model_info["dockerfile"], f.strip())
+                if _is_prefix_variant(prefix, f.strip())
             ]
 
             dockerfiles = {}

@@ -33,6 +33,7 @@ from madengine.core.errors import (
     create_error_context,
 )
 from madengine.deployment.common import is_self_managed_launcher
+from madengine.execution import image_spec
 from madengine.execution.docker_builder import DockerBuilder
 from madengine.execution.dockerfile_utils import (
     dockerfile_requires_explicit_mad_arch_build_arg,
@@ -245,6 +246,24 @@ class BuildOrchestrator:
             DiscoveryError: If model discovery fails
             BuildError: If Docker build fails
         """
+        # --dry-run only plans a local Docker build. These modes would still pull,
+        # submit jobs or create environments, so refuse them rather than half-run.
+        # `is True`: tests pass MagicMock args, whose attributes are truthy.
+        if getattr(self.args, "dry_run", False) is True and (
+            use_image or build_on_compute
+        ):
+            raise ConfigurationError(
+                "--dry-run cannot be combined with --use-image or --build-on-compute",
+                context=create_error_context(
+                    operation="build",
+                    component="BuildOrchestrator",
+                ),
+                suggestions=[
+                    "--use-image has no build to plan; drop --dry-run",
+                    "--build-on-compute submits a job; drop --dry-run",
+                ],
+            )
+
         # --use-image and --build-on-compute are mutually exclusive
         if use_image and build_on_compute:
             raise ConfigurationError(
@@ -264,6 +283,16 @@ class BuildOrchestrator:
         from madengine.orchestration.platform import resolve_context_platform
 
         if resolve_context_platform(self.additional_context) == "bare_metal":
+            if getattr(self.args, "dry_run", False) is True:
+                raise ConfigurationError(
+                    "--dry-run is not supported with platform bare_metal: "
+                    "that build creates conda environments",
+                    context=create_error_context(
+                        operation="build",
+                        component="BuildOrchestrator",
+                    ),
+                    suggestions=["Drop --dry-run, or use the Docker platform"],
+                )
             return self._execute_bare_metal_build(manifest_output=manifest_output)
 
         # Handle pre-built image mode
@@ -396,6 +425,7 @@ class BuildOrchestrator:
                 self.context,
                 self.console,
                 live_output=getattr(self.args, "live_output", False),
+                dry_run=getattr(self.args, "dry_run", False) is True,
             )
             self._warn_if_mad_arch_unresolved_for_dockerfiles(models, builder)
 
@@ -522,6 +552,39 @@ class BuildOrchestrator:
                     "Check disk space for Docker builds",
                 ],
             ) from e
+
+    def explain(self) -> List[Dict]:
+        """Print how each selected model would be built, without building.
+
+        For an ``image_spec`` card this is the backend Dockerfile and the resolved
+        build plan; for any other card it is the hand-written Dockerfile.
+        """
+        models = DiscoverModels(args=self.args).run()
+        builder = DockerBuilder(self.context, self.console)
+        context_args = self.context.ctx.get("docker_build_arg", {})
+        rows = []
+        for model in models:
+            spec = image_spec.effective_image_spec(model, self.context.ctx)
+            for dockerfile in builder._get_dockerfiles_for_model(model):
+                row = {"model": model["name"], "dockerfile": dockerfile}
+                if spec:
+                    plan = image_spec.resolve(
+                        spec,
+                        builder._infer_gpu_vendor_from_dockerfile(dockerfile),
+                        context_args.get("MAD_SYSTEM_GPU_ARCHITECTURE"),
+                        name=model["name"],
+                    )
+                    row["build_plan"] = plan.to_dict()
+                    card_args = model.get("docker_build_arg") or {}
+                    overridden = sorted(
+                        k for k in plan.build_args
+                        if k in context_args or k in card_args
+                    )
+                    if overridden:
+                        row["build_plan"]["overridden_args"] = overridden
+                rows.append(row)
+        self.rich_console.print_json(json.dumps(rows))
+        return rows
 
     def _execute_with_prebuilt_image(
         self,
@@ -1121,6 +1184,25 @@ class BuildOrchestrator:
         for model in models:
             model_name = model.get("name", "unknown")
             dockerfile = model.get("dockerfile", "")
+            # An image_spec card builds the Dockerfile madengine generates for it
+            # (under .madengine/build/ of this directory, which the compute node
+            # shares with the submit node), with the same MAD_BUILD_PLAN arg as a
+            # local build.
+            card_spec = image_spec.effective_image_spec(model, self.context.ctx)
+            spec_plan = None
+            if card_spec:
+                spec_plan = image_spec.resolve(
+                    card_spec,
+                    "AMD",
+                    (self.context.ctx.get("docker_build_arg") or {}).get(
+                        "MAD_SYSTEM_GPU_ARCHITECTURE"
+                    )
+                    or (model.get("docker_build_arg") or {}).get(
+                        "MAD_SYSTEM_GPU_ARCHITECTURE"
+                    ),
+                    name=model_name,
+                )
+                dockerfile = spec_plan.dockerfile_prefix
             dockerfile_path = ""
             for pattern in [
                 f"{dockerfile}.ubuntu.amd.Dockerfile",
@@ -1165,6 +1247,10 @@ class BuildOrchestrator:
             build_arg = dict(self.context.ctx.get("docker_build_arg", {}) or {})
             for card_arg, card_value in (model.get("docker_build_arg") or {}).items():
                 build_arg.setdefault(card_arg, card_value)
+            if spec_plan:
+                # Lowest layer, as in DockerBuilder.build_image: context and card win.
+                for plan_arg, plan_value in spec_plan.build_args.items():
+                    build_arg.setdefault(plan_arg, plan_value)
             build_arg_flags = " ".join(
                 f"--build-arg {shlex.quote(str(k))}={shlex.quote(str(v))}"
                 for k, v in build_arg.items()
@@ -1182,6 +1268,7 @@ class BuildOrchestrator:
                     "local_image_name": local_image_name,
                     "registry_image_name": registry_image_name,
                     "build_arg_flags": build_arg_flags,
+                    "build_plan": spec_plan.to_dict() if spec_plan else None,
                 }
             )
         self.rich_console.print("")
@@ -1355,6 +1442,8 @@ exit 0
                     "built_on_compute": True,
                     "registry": registry,
                 }
+                if pmd["build_plan"]:
+                    built_images[mn]["build_plan"] = pmd["build_plan"]
                 built_models[mn] = {
                     "name": mn,
                     "image": rim,
@@ -1815,7 +1904,7 @@ exit 0
             # values came back as this run's additional_context.env_vars and could
             # no longer be told apart from the user's -- which is exactly the
             # distinction a slurm_multi card needs (see
-            # SlurmDeployment._user_env_vars).
+            # slurm_multi_env.user_env_vars).
             from madengine.deployment.config_loader import PRESET_ENV_KEYS
 
             for key in self.additional_context.get(PRESET_ENV_KEYS, []):

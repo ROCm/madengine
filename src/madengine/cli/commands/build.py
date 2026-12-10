@@ -36,6 +36,45 @@ from ..validators import (
 )
 
 
+def _image_build_of(key: str, model: dict, images: dict) -> Optional[dict]:
+    """The built_images entry of a built_models entry, however the build path keyed them:
+    a local build keys both by the image name (the card has no image field), the prebuilt
+    (--use-image) and build-on-compute paths by the model name."""
+    for candidate in (key, model.get("docker_image"), model.get("image"), model.get("name")):
+        if candidate and isinstance(images.get(candidate), dict):
+            return images[candidate]
+    return None
+
+
+def write_emitted_configs(manifest_file: str, out_dir: str) -> int:
+    """Each built multinode card's configuration file (slurm_multi_env.emit_config), recorded in
+    the manifest. Returns how many were written."""
+    from pathlib import Path
+
+    from madengine.deployment.slurm_multi_env import emit_config
+
+    with open(manifest_file) as f:
+        manifest = json.load(f)
+    n = 0
+    images = manifest.get("built_images") or {}
+    for key, model in (manifest.get("built_models") or {}).items():
+        image_build = _image_build_of(key, model, images)
+        card = model
+        env = model.get("env_vars") or {}
+        if image_build and not (model.get("docker_image") or env.get("DOCKER_IMAGE_NAME")):
+            # A local build records the image only as the entry's key / build entry.
+            image = image_build.get("registry_image") or image_build.get("docker_image")
+            if image:
+                card = dict(model, docker_image=image)
+        got = emit_config(card, Path(out_dir), image_build)
+        if got:
+            model["emitted_config"] = got
+            n += 1
+    with open(manifest_file, "w") as f:
+        json.dump(manifest, f, indent=2)
+    return n
+
+
 def build(
     tags: Annotated[
         List[str],
@@ -75,6 +114,24 @@ def build(
             help="Build Docker images on SLURM compute node instead of login node",
         ),
     ] = False,
+    explain: Annotated[
+        bool,
+        typer.Option(
+            "--explain",
+            help="Print the Dockerfile and resolved image_spec plan for each model, without building",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Write build_manifest.json with each model's docker build command, "
+                "without building, pulling, logging in or pushing. The manifest is "
+                "marked dry_run and cannot be passed to 'madengine run'"
+            ),
+        ),
+    ] = False,
     additional_context: Annotated[
         str,
         typer.Option(
@@ -112,6 +169,16 @@ def build(
         Optional[str],
         typer.Option(
             "--summary-output", "-s", help="Output file for build summary JSON"
+        ),
+    ] = None,
+    emit_config: Annotated[
+        Optional[str],
+        typer.Option(
+            "--emit-config",
+            help="Also write each multinode card's configuration in its generalized form under this "
+                 "directory (MAD's emit.py: the card on the shared layers, its image as a spec over "
+                 "compat; what compat lacks merged into DIR/compat/rocm.yaml) and record it in the "
+                 "manifest (built_models.<card>.emitted_config). With --use-image nothing is built.",
         ),
     ] = None,
     live_output: Annotated[
@@ -285,7 +352,12 @@ def build(
             batch_build_metadata=batch_build_metadata if batch_build_metadata else None,
             use_image=use_image,
             build_on_compute=build_on_compute,
+            dry_run=dry_run,
         )
+
+        if explain:
+            BuildOrchestrator(args).explain()
+            raise typer.Exit(ExitCode.SUCCESS)
 
         # Initialize orchestrator in build-only mode
         with Progress(
@@ -313,6 +385,10 @@ def build(
             with open(manifest_output, "r") as f:
                 manifest = json.load(f)
                 build_summary = manifest.get("summary", {})
+
+            if emit_config:
+                emitted = write_emitted_configs(manifest_output, emit_config)
+                console.print(f"[cyan]Configurations written for {emitted} card(s) under {emit_config}[/cyan]")
 
             progress.update(task, description="Build completed!")
 
