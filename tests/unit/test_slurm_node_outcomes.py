@@ -14,6 +14,7 @@ No test here reaches a cluster.
 """
 
 import io
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -42,7 +43,8 @@ def _deployment(tmp_path, nodes=2, multiple_results=CSV_NAME):
     dep.nodes = nodes
     dep.gpus_per_node = 8
     dep.distributed_config = {"launcher": "torchrun"}
-    dep.config = SimpleNamespace(additional_context={})
+    dep.config = SimpleNamespace(additional_context={}, monitor=True)
+    dep.inside_allocation = False
     model = {"name": MODEL, "scripts": "scripts/primus/run.sh"}
     if multiple_results:
         model["multiple_results"] = multiple_results
@@ -163,6 +165,46 @@ class TestNodeOutcomes:
         out = _summary(dep)
         assert re.search(r"node 0\s+c16-18\s+exit 0\s+OK", out)
         assert re.search(r"node 1\s+c15-08\s+exit 0\s+FAILED: torchrun reported", out)
+
+    def test_quiet_mode_failure_in_the_run_log_fails_the_run(self, tmp_path):
+        """Without --live-output the workload output reaches only the run log."""
+        dep = _deployment(tmp_path)
+        _node(dep, 0)
+        _node(dep, 1, exit_code=0, csv=PERF_CSV)
+        run_log = dep.output_dir / MODEL / JOB / "node_1" / "m_img.run.live.log"
+        run_log.write_text("iteration 15\n" + CHILD_FAILED)
+        results = dep.collect_results(JOB)
+        assert results["successful_runs"] == []
+        assert results["failed_runs"][0]["error"] == (
+            "node 1: torchrun reported a failed worker (ChildFailedError)"
+        )
+
+    def test_multiple_results_path_persists_node_outcomes(self, tmp_path):
+        dep = _deployment(tmp_path)
+        _node(dep, 0)
+        _node(dep, 1, exit_code=1, csv=PERF_CSV)
+        dep.collect_results(JOB)
+        summary = json.loads(
+            (dep.output_dir / MODEL / JOB / "results_summary.json").read_text()
+        )
+        assert [o["ok"] for o in summary["node_outcomes"]] == [True, False]
+
+    def test_submit_only_run_is_not_checked_before_it_completes(self, tmp_path):
+        """monitor off: collect_results runs right after sbatch, with no node logs yet."""
+        dep = _deployment(tmp_path)
+        dep.config.monitor = False
+        results = dep.collect_results(JOB)
+        assert results["failed_runs"] == []
+        assert "node_outcomes" not in results
+
+    def test_in_place_run_is_checked_even_with_monitor_off(self, tmp_path):
+        dep = _deployment(tmp_path)
+        dep.config.monitor = False
+        dep.inside_allocation = True
+        _node(dep, 0, csv=PERF_CSV)
+        _node(dep, 1, exit_code=1)
+        results = dep.collect_results(JOB)
+        assert results["failed_runs"][0]["error"] == "node 1: exit code 1"
 
     def test_single_node_is_not_checked(self, tmp_path):
         dep = _deployment(tmp_path, nodes=1)

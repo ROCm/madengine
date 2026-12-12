@@ -2717,8 +2717,15 @@ export MASTER_PORT={master_port}
                 reasons.append(f"exit code {exit_code}")
             if log is None:
                 reasons.append("log missing")
-            elif self._LAUNCHER_FAILED_MARKER in log.read_text(
-                encoding="utf-8", errors="ignore"
+            # Without --live-output the workload writes only to its run log,
+            # which the task script copies into node_<rank>/ when it exits 0.
+            scanned = ([log] if log else []) + sorted(
+                (job_dir / f"node_{rank}").glob("*.log")
+            )
+            if self._LAUNCHER_FAILED_MARKER in err_text or any(
+                self._LAUNCHER_FAILED_MARKER
+                in p.read_text(encoding="utf-8", errors="ignore")
+                for p in scanned
             ):
                 reasons.append("torchrun reported a failed worker (ChildFailedError)")
             outcomes.append(
@@ -2820,10 +2827,26 @@ export MASTER_PORT={master_port}
         job_dir = self.output_dir / model_name_for_path / deployment_id
         job_dir.mkdir(parents=True, exist_ok=True)
 
+        # A submit-only run (monitor off) collects right after sbatch, before
+        # any node has a log or an exit record. In-place runs have finished.
         node_outcomes: List[Dict[str, Any]] = []
-        if self.nodes > 1:
+        if self.nodes > 1 and (self.config.monitor or self.runs_in_place):
             node_outcomes = self._node_outcomes(deployment_id, job_dir)
             results["node_outcomes"] = node_outcomes
+            # Later result paths overwrite this with a fuller summary; the
+            # multiple_results path and a run with no parsed metric never do.
+            (job_dir / "results_summary.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": deployment_id,
+                        "model": model_name,
+                        "nodes": self.nodes,
+                        "node_outcomes": node_outcomes,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         nodes_ok = all(o["ok"] for o in node_outcomes)
 
         # Gather log content per node: from job_dir/node_N/ (new) or flat output_dir .out files
