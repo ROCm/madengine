@@ -2667,6 +2667,108 @@ export MASTER_PORT={master_port}
             )
         return best_candidate
 
+    # Written by the task script's EXIT trap straight to the node's .err log on
+    # the shared filesystem. The node_<rank>/stderr.err copy is taken before the
+    # script exits, so it never holds this line.
+    _NODE_EXIT_RE = re.compile(
+        r"Node (\d+) \(([^)]*)\): task script exiting with code (\d+)"
+    )
+    # torchrun's elastic agent raises this once a local worker has failed for
+    # good, after any restarts. The node can still exit 0: a model script that
+    # ignores torchrun's status leaves this line as the only record, and a
+    # performance metric outranks the in-job error-pattern match.
+    _LAUNCHER_FAILED_MARKER = (
+        "torch.distributed.elastic.multiprocessing.errors.ChildFailedError"
+    )
+
+    @classmethod
+    def _node_exit_record(cls, err_text: str, rank: int) -> tuple:
+        """(host, exit code) from the last EXIT-trap line for *rank*, else ("", None)."""
+        record = ("", None)
+        for match in cls._NODE_EXIT_RE.finditer(err_text):
+            if int(match.group(1)) == rank:
+                record = (match.group(2), int(match.group(3)))
+        return record
+
+    def _node_outcomes(self, deployment_id: str, job_dir: Path) -> List[Dict[str, Any]]:
+        """Check every node of a multi-node run, not only the one that reports metrics.
+
+        A node fails when its log is missing or empty, when no exit code was
+        recorded for it, when it exited non-zero, or when torchrun on it
+        reported a failed worker.
+        """
+        outcomes = []
+        for rank in range(self.nodes):
+            stem = f"madengine-*_{deployment_id}_node_{rank}"
+            logs = sorted(self.output_dir.glob(f"{stem}.out")) + [
+                job_dir / f"node_{rank}" / "stdout.out"
+            ]
+            log = next((p for p in logs if p.is_file() and p.stat().st_size), None)
+            err_text = "".join(
+                p.read_text(encoding="utf-8", errors="ignore")
+                for p in sorted(self.output_dir.glob(f"{stem}.err"))
+            )
+            host, exit_code = self._node_exit_record(err_text, rank)
+
+            reasons = []
+            if exit_code is None:
+                reasons.append("no exit code recorded")
+            elif exit_code != 0:
+                reasons.append(f"exit code {exit_code}")
+            if log is None:
+                reasons.append("log missing")
+            # Without --live-output the workload writes only to its run log,
+            # which the task script copies into node_<rank>/ when it exits 0.
+            scanned = ([log] if log else []) + sorted(
+                (job_dir / f"node_{rank}").glob("*.log")
+            )
+            if self._LAUNCHER_FAILED_MARKER in err_text or any(
+                self._LAUNCHER_FAILED_MARKER
+                in p.read_text(encoding="utf-8", errors="ignore")
+                for p in scanned
+            ):
+                reasons.append("torchrun reported a failed worker (ChildFailedError)")
+            outcomes.append(
+                {
+                    "node": rank,
+                    "host": host,
+                    "exit_code": exit_code,
+                    "log": str(log) if log else None,
+                    "ok": not reasons,
+                    "reasons": reasons,
+                }
+            )
+
+        self.console.print(f"[bold]Per-node outcome (job {deployment_id}):[/bold]")
+        for o in outcomes:
+            exit_text = "?" if o["exit_code"] is None else o["exit_code"]
+            verdict = (
+                "[green]OK[/green]"
+                if o["ok"]
+                else f"[red]FAILED: {'; '.join(o['reasons'])}[/red]"
+            )
+            self.console.print(
+                f"  node {o['node']}  {o['host'] or '?'}  exit {exit_text}  {verdict}"
+            )
+        return outcomes
+
+    @staticmethod
+    def _fail_runs_on_bad_nodes(
+        results: Dict[str, Any], outcomes: List[Dict[str, Any]], model: str
+    ) -> None:
+        """Move every run to failed_runs, naming the bad nodes, if any node failed."""
+        bad = [o for o in outcomes if not o["ok"]]
+        if not bad:
+            return
+        error = "; ".join(f"node {o['node']}: {', '.join(o['reasons'])}" for o in bad)
+        for run in results["successful_runs"]:
+            results["failed_runs"].append(dict(run, status="FAILURE"))
+        results["successful_runs"] = []
+        if not results["failed_runs"]:
+            results["failed_runs"].append({"model": model, "status": "FAILURE"})
+        for run in results["failed_runs"]:
+            run.setdefault("error", error)
+
     def collect_results(self, deployment_id: str) -> Dict[str, Any]:
         """Collect performance results from SLURM output files.
 
@@ -2724,6 +2826,28 @@ export MASTER_PORT={master_port}
 
         job_dir = self.output_dir / model_name_for_path / deployment_id
         job_dir.mkdir(parents=True, exist_ok=True)
+
+        # A submit-only run (monitor off) collects right after sbatch, before
+        # any node has a log or an exit record. In-place runs have finished.
+        node_outcomes: List[Dict[str, Any]] = []
+        if self.nodes > 1 and (self.config.monitor or self.runs_in_place):
+            node_outcomes = self._node_outcomes(deployment_id, job_dir)
+            results["node_outcomes"] = node_outcomes
+            # Later result paths overwrite this with a fuller summary; the
+            # multiple_results path and a run with no parsed metric never do.
+            (job_dir / "results_summary.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": deployment_id,
+                        "model": model_name,
+                        "nodes": self.nodes,
+                        "node_outcomes": node_outcomes,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        nodes_ok = all(o["ok"] for o in node_outcomes)
 
         # Gather log content per node: from job_dir/node_N/ (new) or flat output_dir .out files
         per_node_log_contents: List[tuple] = []
@@ -2894,6 +3018,11 @@ export MASTER_PORT={master_port}
                 self.console.print(
                     f"[green]✓ Updated perf.csv, perf_super.* from multiple_results (Docker-compatible)[/green]"
                 )
+                self._fail_runs_on_bad_nodes(
+                    results,
+                    node_outcomes,
+                    model_info_for_entry.get("name", model_name),
+                )
                 return results
             # multiple_results set but CSV not found: fall through to single-result path (may write FAILURE)
 
@@ -2973,6 +3102,8 @@ export MASTER_PORT={master_port}
                     )
 
         if run_details_dict is not None:
+            if not nodes_ok:
+                run_details_dict["status"] = "FAILURE"
             perf_entry_path = Path("perf_entry.json")
             with open(perf_entry_path, "w") as f:
                 json.dump(run_details_dict, f, indent=2)
@@ -3030,6 +3161,7 @@ export MASTER_PORT={master_port}
                 "model": model_name,
                 "nodes": self.nodes,
                 "per_node_metrics": per_node_metrics,
+                "node_outcomes": node_outcomes,
                 "final_metric": run_details_dict.get("metric", ""),
                 "final_performance": str(run_details_dict.get("performance", "")),
                 "perf_entry_path": str(perf_entry_path),
@@ -3046,6 +3178,9 @@ export MASTER_PORT={master_port}
         # the whole perf.csv so Execution Results shows only the current run.
         if run_details_dict is None:
             self._collect_results_parse_perf_csv(results, session_start_row)
+        self._fail_runs_on_bad_nodes(
+            results, node_outcomes, model_info_for_entry.get("name", model_name)
+        )
         self.console.print(
             f"[green]✓ Collected results: {len(results['perf_files'])} perf files, "
             f"{len(results['logs'])} log files[/green]"
