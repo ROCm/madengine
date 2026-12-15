@@ -2680,6 +2680,9 @@ export MASTER_PORT={master_port}
     _LAUNCHER_FAILED_MARKER = (
         "torch.distributed.elastic.multiprocessing.errors.ChildFailedError"
     )
+    # ContainerRunner.run_container prints this to stdout before redirecting
+    # the workload's output into that file.
+    _RUN_LOG_RE = re.compile(r"^Run log will be written to: (\S+)\s*$", re.MULTILINE)
 
     @classmethod
     def _node_exit_record(cls, err_text: str, rank: int) -> tuple:
@@ -2715,17 +2718,26 @@ export MASTER_PORT={master_port}
                 reasons.append("no exit code recorded")
             elif exit_code != 0:
                 reasons.append(f"exit code {exit_code}")
+            log_text = log.read_text(encoding="utf-8", errors="ignore") if log else ""
             if log is None:
                 reasons.append("log missing")
             # Without --live-output the workload writes only to its run log,
             # which the task script copies into node_<rank>/ when it exits 0.
-            scanned = ([log] if log else []) + sorted(
-                (job_dir / f"node_{rank}").glob("*.log")
-            )
-            if self._LAUNCHER_FAILED_MARKER in err_text or any(
-                self._LAUNCHER_FAILED_MARKER
-                in p.read_text(encoding="utf-8", errors="ignore")
-                for p in scanned
+            # Scan only the run logs this invocation named: the workspace is an
+            # rsync of the project root, so node_<rank>/ can also hold *.log
+            # files left by earlier runs.
+            run_logs = [
+                job_dir / f"node_{rank}" / Path(name).name
+                for name in self._RUN_LOG_RE.findall(log_text)
+            ]
+            if any(
+                self._LAUNCHER_FAILED_MARKER in text
+                for text in [log_text, err_text]
+                + [
+                    p.read_text(encoding="utf-8", errors="ignore")
+                    for p in run_logs
+                    if p.is_file()
+                ]
             ):
                 reasons.append("torchrun reported a failed worker (ChildFailedError)")
             outcomes.append(

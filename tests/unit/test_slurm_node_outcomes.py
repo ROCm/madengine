@@ -33,6 +33,8 @@ CHILD_FAILED = (
     "  exitcode  : -11 (pid: 770)  (SIGSEGV)\n"
 )
 PERF_CSV = "model,performance,metric\nscout-bf16,4325.3,tokens_per_second_per_gpu\n"
+RUN_LOG = "primus_scout_img.run.live.log"
+RUN_LOG_LINE = f"Run log will be written to: {RUN_LOG}\nStatus: SUCCESS\n"
 
 
 def _deployment(tmp_path, nodes=2, multiple_results=CSV_NAME):
@@ -170,14 +172,26 @@ class TestNodeOutcomes:
         """Without --live-output the workload output reaches only the run log."""
         dep = _deployment(tmp_path)
         _node(dep, 0)
-        _node(dep, 1, exit_code=0, csv=PERF_CSV)
-        run_log = dep.output_dir / MODEL / JOB / "node_1" / "m_img.run.live.log"
+        _node(dep, 1, exit_code=0, csv=PERF_CSV, stdout=RUN_LOG_LINE)
+        run_log = dep.output_dir / MODEL / JOB / "node_1" / RUN_LOG
         run_log.write_text("iteration 15\n" + CHILD_FAILED)
         results = dep.collect_results(JOB)
         assert results["successful_runs"] == []
         assert results["failed_runs"][0]["error"] == (
             "node 1: torchrun reported a failed worker (ChildFailedError)"
         )
+
+    def test_stale_log_from_an_earlier_run_is_not_scanned(self, tmp_path):
+        """The task script rsyncs the project root, so old *.log files ride along."""
+        dep = _deployment(tmp_path)
+        _node(dep, 0)
+        _node(dep, 1, exit_code=0, csv=PERF_CSV, stdout=RUN_LOG_LINE)
+        node_dir = dep.output_dir / MODEL / JOB / "node_1"
+        (node_dir / RUN_LOG).write_text("iteration 15\ntraining done\n")
+        (node_dir / "m_old-image.run.live.log").write_text(CHILD_FAILED)
+        results = dep.collect_results(JOB)
+        assert results["failed_runs"] == []
+        assert [o["ok"] for o in results["node_outcomes"]] == [True, True]
 
     def test_multiple_results_path_persists_node_outcomes(self, tmp_path):
         dep = _deployment(tmp_path)
@@ -237,3 +251,11 @@ class TestExitTrapContract:
             check=False,
         )
         assert SlurmDeployment._node_exit_record(err.read_text(), 1)[1] == 7
+
+    def test_run_log_line_matches_what_the_container_runner_prints(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src/madengine/execution/container_runner.py"
+        ).read_text()
+        assert 'print(f"Run log will be written to: {log_file_path}")' in source
+        assert SlurmDeployment._RUN_LOG_RE.findall(RUN_LOG_LINE) == [RUN_LOG]
