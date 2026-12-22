@@ -325,7 +325,8 @@ class DocumentTransformer:
                 value = value.to_pydatetime()
             
             # Keep None as None (not empty string)
-            if pd.isna(value):
+            # (pd.isna checks lists element by element, so only ask it about scalars)
+            if pd.api.types.is_scalar(value) and pd.isna(value):
                 value = None
             
             normalized[key] = value
