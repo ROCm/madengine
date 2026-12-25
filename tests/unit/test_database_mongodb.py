@@ -365,6 +365,22 @@ def test_document_transformer_adds_metadata():
 
 
 @pytest.mark.unit
+def test_document_transformer_keeps_list_and_dict_values():
+    """Lists and dicts are stored as they are; only missing scalars become None."""
+    transformer = DocumentTransformer(UploadOptions(add_metadata=False))
+    doc = {
+        "tags": ["vllm", "mi300x"],
+        "one": [None],
+        "configs": {"tp": 8},
+        "perf": float("nan"),
+    }
+
+    assert transformer.transform([doc]) == [
+        {"tags": ["vllm", "mi300x"], "one": [None], "configs": {"tp": 8}, "perf": None}
+    ]
+
+
+@pytest.mark.unit
 def test_document_transformer_preserves_existing_metadata():
     """Test that transformer preserves existing created_date."""
     options = UploadOptions(add_metadata=True)
